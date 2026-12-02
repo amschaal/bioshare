@@ -9,9 +9,20 @@ from django.utils.translation import gettext_lazy as _
 from bioshareX.models import EmailFooter, FilePath, GroupProfile, Share, SSHKey
 from bioshareX.utils import check_symlinks_dfs, paths_contain, search_illegal_symlinks, test_path
 
+# Share names are display-only (never a path, header or filename) and are
+# escaped wherever they're rendered, so allow any printable character. Reject
+# control characters (including newlines and tabs) and, as a precaution against
+# a future unescaped render, < and >.
+SHARE_NAME_REGEX = r'^[^\x00-\x1f\x7f<>]+$'
+SHARE_NAME_ERRORS = {'invalid': "Share names can't contain < or >, line breaks, or control characters."}
+# Mirrors Share.name; declaring the field here drops the model's own limit.
+SHARE_NAME_MAX_LENGTH = 125
+# The name fields pass strip=True explicitly: RegexField, unlike CharField,
+# defaults to strip=False, which would let an all-spaces name through.
+
 
 class ShareForm(forms.ModelForm):
-    name = forms.RegexField(regex=r'^[\w\d\s\'"\.!\?\-:,]+$',error_messages={'invalid':'Please avoid special characters'})
+    name = forms.RegexField(regex=SHARE_NAME_REGEX, max_length=SHARE_NAME_MAX_LENGTH, strip=True, error_messages=SHARE_NAME_ERRORS)
     notes = forms.RegexField(regex=r'^[\w\d\s\'"\.!\?\-@:\(\),;\\\/]+$',label='Description',error_messages={'invalid':'Please avoid special characters'},widget=forms.Textarea(attrs={'rows':5,'cols':80}),required=False)
     tags = forms.RegexField(regex=r'^[\w\d\s,]+$',required=False,error_messages={'invalid':'Only use comma delimited alphanumeric tags'},widget=forms.Textarea(attrs={'rows':3,'cols':80,'placeholder':"seperate tags by commas, eg: important, chimpanzee"}))
     def __init__(self, user, *args, **kwargs):
@@ -137,7 +148,7 @@ class ShareForm(forms.ModelForm):
         help_texts = {'slug':'Optionally enter a string to be used in the URL instead of the randomly generated ID.','owner':'Optionally specify a different owner.','email_footer':'Sign-off appended to share notification emails.'}
 
 class SubShareForm(forms.ModelForm):
-    name = forms.RegexField(regex=r'^[\w\d\s\'"\.!\?\-:,]+$',error_messages={'invalid':'Please avoid special characters'})
+    name = forms.RegexField(regex=SHARE_NAME_REGEX, max_length=SHARE_NAME_MAX_LENGTH, strip=True, error_messages=SHARE_NAME_ERRORS)
     notes = forms.RegexField(regex=r'^[\w\d\s\'"\.!\?\-@:,\/]+$',label='Description',error_messages={'invalid':'Please avoid special characters'},widget=forms.Textarea(attrs={'rows':5,'cols':80}),required=False)
     def __init__(self, *args, **kwargs):
         super(SubShareForm, self).__init__(*args, **kwargs)

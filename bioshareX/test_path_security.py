@@ -15,12 +15,13 @@ import tempfile
 
 from django.conf import settings
 from django.contrib.auth.models import User
+from django.core.exceptions import ValidationError
 from django.test import SimpleTestCase, TestCase
 from django.urls import reverse
 
 from bioshareX.exceptions import IllegalPathException
 from bioshareX.file_views import clean_filename, handle_uploaded_file
-from bioshareX.forms import FolderForm, RenameForm
+from bioshareX.forms import FolderForm, RenameForm, ShareForm, SubShareForm
 from bioshareX.models import Filesystem, Share
 from bioshareX.utils import (
     check_symlinks_dfs,
@@ -472,6 +473,78 @@ class TestRenameFormValidation(SimpleTestCase):
 
     def test_to_name_with_dollar_invalid(self):
         self.assertFalse(self._form("old.txt", "$HOME").is_valid())
+
+
+# ---------------------------------------------------------------------------
+# 7a. ShareForm / SubShareForm — share name validation
+# ---------------------------------------------------------------------------
+
+class TestShareNameValidation(SimpleTestCase):
+    """Share names are display-only, so most punctuation is allowed; only
+    control characters, < and >, and over-long names are rejected. Exercises
+    the declared field on both forms directly, so no user/filesystem/DB is
+    needed."""
+
+    FORMS = (ShareForm, SubShareForm)
+
+    def _valid(self, name):
+        for form_class in self.FORMS:
+            with self.subTest(form=form_class.__name__, name=name):
+                self.assertEqual(form_class.base_fields["name"].clean(name), name.strip())
+
+    def _invalid(self, name):
+        for form_class in self.FORMS:
+            with self.subTest(form=form_class.__name__, name=name):
+                with self.assertRaises(ValidationError):
+                    form_class.base_fields["name"].clean(name)
+
+    def test_plain_name_valid(self):
+        self._valid("Renamed Share")
+
+    def test_brackets_and_parentheses_valid(self):
+        self._valid("RNA-seq (batch 2) [final]")
+
+    def test_common_punctuation_valid(self):
+        self._valid("Smith & Jones / 2024 #3; 50% done, v1.2+ @lab = 'ok' \"yes\"")
+
+    def test_unicode_valid(self):
+        self._valid("Ünïcödé — données 測試")
+
+    def test_other_symbols_valid(self):
+        self._valid("a{b}|c*~$`^")
+
+    def test_surrounding_whitespace_stripped(self):
+        self._valid("  padded name  ")
+
+    def test_subshare_default_name_valid(self):
+        # views.create_subshare pre-fills "<parent>: <folder>"; folder names
+        # often carry punctuation the old allowlist rejected.
+        self._valid("Sequencing (run 3): sample_01 [R&D]")
+
+    def test_angle_brackets_invalid(self):
+        self._invalid("Samples <2024>")
+        self._invalid("a>b")
+        self._invalid("<script>alert(1)</script>")
+
+    def test_newline_invalid(self):
+        self._invalid("line1\nline2")
+        self._invalid("line1\r\nline2")
+
+    def test_tab_invalid(self):
+        self._invalid("a\tb")
+
+    def test_control_characters_invalid(self):
+        self._invalid("x\x00y")
+        self._invalid("x\x1by")
+        self._invalid("x\x7fy")
+
+    def test_blank_invalid(self):
+        self._invalid("")
+        self._invalid("   ")
+
+    def test_max_length(self):
+        self._valid("a" * 125)
+        self._invalid("a" * 126)
 
 
 # ---------------------------------------------------------------------------
