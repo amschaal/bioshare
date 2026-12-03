@@ -697,21 +697,57 @@ class SFTPInterface (SFTPServerInterface):
     def session_ended(self):
         SFTPServerInterface.session_ended(self)
         Share.objects.filter(id__in=list(self.shares_accessed)).update(last_data_access=timezone.now())
+    def _split_path(self, path):
+        """
+        Take a client path apart: '/<share>/<subpath>' -> (share key, subpath).
+
+        Every method that turns a client path into a share or a filesystem path
+        goes through here, so that they all agree on what a path means.
+        paramiko hands over the path as the client sent it -- only REALPATH is
+        canonicalised -- so this is where it is normalised.
+
+        It is normalised lexically, as posixpath.normpath would: empty and '.'
+        components are dropped and '..' removes the component before it.  The
+        subpath that comes back is always relative and never contains '..', so
+        joining it onto a share's root stays under that root.  Symlinks inside
+        the share are a separate matter, handled by _realpath and is_realpath.
+
+        '..' is resolved rather than refused because clients send it as typed
+        (`ls ..`, `get ../other/file`).  '/a/../b/x' is '/b/x', and is
+        authorised as that.
+
+        A path containing NUL, or one that names no share, is refused.
+        """
+        if '\x00' in path:
+            logging.warning('Received an invalid path: %r', path)
+            raise PermissionDenied("Received an invalid path")
+        components = []
+        for component in path.split('/'):
+            if component in ('', '.'):
+                continue
+            if component == '..':
+                if components:
+                    components.pop()
+                continue
+            components.append(component)
+        if not components:
+            # '/' itself, or something that resolves to it.  The root is not a
+            # share; the operations that act on it check for '/' themselves.
+            logging.warning('Received an invalid path: %r', path)
+            raise PermissionDenied("Received an invalid path: %s" % path)
+        return components[0], '/'.join(components[1:])
     def _get_share(self,path):
-        parts = path.split(os.path.sep)
-        if len(parts) < 2:
-            logging.warning('Received an invalid path: %s', path)
-            raise PermissionDenied("Received an invalid path: %s"%path)
-        if parts[1] not in self.shares and self.user.id == -1: #Anonymous users don't yet have a dictionary of shares.
+        share_key, _ = self._split_path(path)
+        if share_key not in self.shares and self.user.id == -1: #Anonymous users don't yet have a dictionary of shares.
             try:
-                share = Share.get_by_slug_or_id(parts[1])
+                share = Share.get_by_slug_or_id(share_key)
                 self.shares[share.slug_or_id] = share
             except Share.DoesNotExist:
                 pass
-        if parts[1] not in self.shares:
+        if share_key not in self.shares:
             logging.warning('Share does not exist: {}, {}'.format(path, self.shares))
-            raise PermissionDenied("Share does not exist: {}".format(parts[1]))
-        share = self.shares[parts[1]]
+            raise PermissionDenied("Share does not exist: {}".format(share_key))
+        share = self.shares[share_key]
         now = timezone.now()
         last_checked = self._symlink_checked.get(share.id)
         if not last_checked or (now - last_checked).total_seconds() > SYMLINK_RECHECK_INTERVAL_SECONDS:
@@ -778,8 +814,7 @@ class SFTPInterface (SFTPServerInterface):
             self.modified_date[share.id] = current_date
             Share.objects.filter(id=share.id,updated__lt=current_date).update(updated=current_date)
     def _get_subpath(self, path): # takes /<share_id>/subpath
-        parts = path.split(os.path.sep)
-        return os.path.sep.join(parts[2:])
+        return self._split_path(path)[1]
     def _create_log(self, path, action, text): # takes /<share_id>/subpath for path
         ShareLog.create(share=self._get_share(path),user=self.user,action=action,paths=[self._get_subpath(path)], text=text)
     def _get_bioshare_path_permissions(self,path):
@@ -805,16 +840,15 @@ class SFTPInterface (SFTPServerInterface):
     def _realpath(self, path):
 #         print 'realpath'
 #         print path
-        parts = path.split(os.path.sep)
         share = self._get_share(path)
-        realpath = os.path.realpath(os.path.join(share.get_realpath(),os.path.sep.join(parts[2:])))
-        # Containment must be to THIS share's own root (plus legitimate symlink
-        # targets), NOT the global DIRECTORY_WHITELIST.  DIRECTORY_WHITELIST
-        # includes FILESYSTEM_DIRECTORIES (e.g. /data/shares), the parent of every
-        # share, so checking against it lets a `..` in an SFTP path escape into a
-        # sibling share that the session was never granted access to.  The HTTP
-        # layer avoids this by running test_path() (which rejects `..`); SFTP has
-        # no such step, so we enforce per-share containment here instead.
+        realpath = os.path.realpath(os.path.join(share.get_realpath(), self._get_subpath(path)))
+        # The subpath is relative and has no `..` in it (see _split_path), so
+        # what this checks is where symlinks inside the share lead.
+        #
+        # Containment is to THIS share's own root plus LINK_TO_DIRECTORIES, the
+        # directories shares may link to -- not the global DIRECTORY_WHITELIST,
+        # which also holds FILESYSTEM_DIRECTORIES (e.g. /data/shares), the
+        # parent of every share.
         allowed_roots = [share.get_realpath()] + list(getattr(settings, 'LINK_TO_DIRECTORIES', []))
         if not paths_contain(allowed_roots,realpath):
             share.check_paths()
@@ -823,10 +857,8 @@ class SFTPInterface (SFTPServerInterface):
 #         print self.ROOT + self.canonicalize(path)
 #         return self.ROOT + self.canonicalize(path)
     def is_realpath(self, path):
-        parts = path.split(os.path.sep)
         share = self._get_share(path)
-        # print('is_realpath', share.is_realpath(os.path.sep.join(parts[2:])), os.path.sep.join(parts[2:]))
-        return share.is_realpath(os.path.sep.join(parts[2:]))
+        return share.is_realpath(self._get_subpath(path))
     def _root_attributes(self):
         """Synthetic attrs for the virtual SFTP root '/' (no real fs path)."""
         now = int(timezone.now().timestamp())

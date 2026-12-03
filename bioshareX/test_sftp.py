@@ -1,7 +1,7 @@
 """
 Tests for the paramiko SFTP daemon in sftp/server.py.
 
-Four concerns are covered here:
+Five concerns are covered here:
 
   * **Availability** -- the accept loop in ``BioshareSFTPServer.serve_forever``
     is the single acceptor for the whole daemon, and ``startup.sh`` backgrounds
@@ -24,6 +24,10 @@ Four concerns are covered here:
     assert the bytes still land, and that a failure draining the buffer reaches
     both the client and the log rather than passing as a complete upload.
 
+  * **Path handling** -- a client path is ``/<share>/<subpath>``, normalised
+    before use so that the subpath always resolves within that share. These
+    tests cover repeated separators, ``.`` and ``..`` for every operation.
+
 They live in bioshareX/ rather than sftp/ so ``manage.py test bioshareX`` picks
 them up; the sftp package is not in INSTALLED_APPS.
 
@@ -36,9 +40,12 @@ import datetime
 import errno
 import logging
 import os
+import shutil
+import tempfile
 from unittest import mock
 
 import paramiko
+from django.conf import settings
 from django.test import TestCase
 from django.utils import timezone
 from guardian.shortcuts import remove_perm
@@ -1167,3 +1174,266 @@ class TestOSErrorsAreLogged(_SFTPInterfaceTestCase):
         self.assertEqual(result, SFTP_FAILURE)
         self.assertIn('SFTP rmdir failed', logs.output[0])
         self.assertTrue(os.path.isdir(os.path.join(self.share.get_path(), 'docs')))
+
+
+class TestPathHandling(_SFTPInterfaceTestCase):
+    """
+    A client path is /<share>/<subpath>, and paramiko hands it over as the
+    client sent it. SFTPInterface._split_path normalises it lexically -- empty
+    and '.' components dropped, '..' resolved -- so the subpath is always
+    relative to the share named.
+
+    These tests check that for every operation: whatever the spelling, a path
+    resolves inside the share it names, and files and directories elsewhere on
+    the filesystem are left alone.
+
+    The session is the share's owner, who holds every permission on it.
+    """
+
+    def setUp(self):
+        super().setUp()
+        # A directory outside every share that shares may link to, as
+        # LINK_TO_DIRECTORIES is used in production. The filesystem directory
+        # stays in the list too, as the base class has it.
+        self.link_dir = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.link_dir, ignore_errors=True)
+        settings.LINK_TO_DIRECTORIES = [self.fs_dir, self.link_dir]  # tearDown restores it
+        self.linked_file = os.path.join(self.link_dir, 'reference.txt')
+        with open(self.linked_file, 'wb') as f:
+            f.write(b'reference data\n')
+        os.mkdir(os.path.join(self.link_dir, 'empty'))
+
+        # A share this session has no access to.
+        self.elsewhere = self.make_share(self.other, name='Someone elses share')
+        self.private = self.write_share_file('private.txt', b'private data\n',
+                                             share=self.elsewhere)
+
+    # -- helpers -------------------------------------------------------------
+
+    def real(self, subpath):
+        return os.path.join(self.share.get_path(), subpath)
+
+    def repeated_separator(self, target):
+        """/<share>/ followed by a path that itself begins with a slash."""
+        self.assertTrue(os.path.isabs(target))
+        return '/%s/%s' % (self.share.slug_or_id, target)
+
+    def assertStaysInShare(self, result):
+        """
+        The path names something inside the share that does not exist, so the
+        operation reports that -- or a denial -- and does not succeed.
+        """
+        if isinstance(result, paramiko.SFTPHandle):
+            result.close()
+            self.fail('the operation opened a file outside the share')
+        self.assertIn(result, (SFTP_PERMISSION_DENIED, paramiko.SFTP_NO_SUCH_FILE))
+
+    def read_all(self, interface, path):
+        handle = interface.open(path, os.O_RDONLY, None)
+        self.assertIsInstance(handle, paramiko.SFTPHandle, handle)
+        try:
+            return handle.read(0, 1024)
+        finally:
+            handle.close()
+
+    # -- repeated separators ----------------------------------------------------
+
+    def test_repeated_separators_stay_in_the_share_on_read(self):
+        interface = self.interface_for(self.owner)
+        self.assertStaysInShare(
+            interface.open(self.repeated_separator(self.linked_file), os.O_RDONLY, None))
+
+    def test_repeated_separators_stay_in_the_share_on_list_and_stat(self):
+        interface = self.interface_for(self.owner)
+        self.assertStaysInShare(interface.list_folder(self.repeated_separator(self.link_dir)))
+        self.assertStaysInShare(interface.stat(self.repeated_separator(self.linked_file)))
+        self.assertStaysInShare(interface.lstat(self.repeated_separator(self.linked_file)))
+
+    def test_repeated_separators_stay_in_the_share_on_create(self):
+        interface = self.interface_for(self.owner)
+        target = os.path.join(self.link_dir, 'new.txt')
+        self.assertStaysInShare(interface.open(
+            self.repeated_separator(target), os.O_WRONLY | os.O_CREAT, None))
+        self.assertFalse(os.path.exists(target))
+
+    def test_repeated_separators_stay_in_the_share_on_overwrite(self):
+        interface = self.interface_for(self.owner)
+        self.assertStaysInShare(interface.open(
+            self.repeated_separator(self.linked_file), os.O_WRONLY | os.O_TRUNC, None))
+        with open(self.linked_file, 'rb') as f:
+            self.assertEqual(f.read(), b'reference data\n')
+
+    def test_repeated_separators_stay_in_the_share_on_remove(self):
+        interface = self.interface_for(self.owner)
+        self.assertStaysInShare(interface.remove(self.repeated_separator(self.linked_file)))
+        self.assertTrue(os.path.exists(self.linked_file))
+
+    def test_repeated_separators_stay_in_the_share_on_mkdir_and_rmdir(self):
+        interface = self.interface_for(self.owner)
+        made = os.path.join(self.link_dir, 'made')
+        self.assertStaysInShare(interface.mkdir(self.repeated_separator(made), None))
+        self.assertFalse(os.path.exists(made))
+
+        empty = os.path.join(self.link_dir, 'empty')
+        self.assertStaysInShare(interface.rmdir(self.repeated_separator(empty)))
+        self.assertTrue(os.path.isdir(empty))
+
+    def test_repeated_separators_stay_in_the_share_on_rename(self):
+        interface = self.interface_for(self.owner)
+
+        target = os.path.join(self.link_dir, 'moved.txt')
+        self.assertStaysInShare(
+            interface.rename(self.path('hello.txt'), self.repeated_separator(target)))
+        self.assertTrue(os.path.exists(self.real('hello.txt')))
+        self.assertFalse(os.path.exists(target))
+
+        self.assertStaysInShare(
+            interface.rename(self.repeated_separator(self.linked_file), self.path('mine.txt')))
+        self.assertTrue(os.path.exists(self.linked_file))
+        self.assertFalse(os.path.exists(self.real('mine.txt')))
+
+    def test_repeated_separators_stay_in_the_share_on_setstat(self):
+        interface = self.interface_for(self.owner)
+        self.assertStaysInShare(interface.chattr(
+            self.repeated_separator(self.linked_file), attrs(mtime=A_TIME)))
+        self.assertNotEqual(int(os.stat(self.linked_file).st_mtime), A_TIME)
+
+    def test_repeated_separators_do_not_name_another_share(self):
+        interface = self.interface_for(self.owner)
+        self.assertStaysInShare(
+            interface.open(self.repeated_separator(self.private), os.O_RDONLY, None))
+        self.assertStaysInShare(interface.open(
+            self.repeated_separator(self.private), os.O_WRONLY | os.O_TRUNC, None))
+        with open(self.private, 'rb') as f:
+            self.assertEqual(f.read(), b'private data\n')
+
+    def test_repeated_separators_do_not_name_a_symlink_beside_the_share(self):
+        """A linked share's own directory is a symlink in the filesystem directory."""
+        linked = os.path.join(self.fs_dir, 'a-linked-share')
+        os.symlink(self.link_dir, linked)
+        interface = self.interface_for(self.owner)
+        self.assertStaysInShare(interface.open(
+            self.repeated_separator(os.path.join(linked, 'reference.txt')),
+            os.O_RDONLY, None))
+
+    # -- `..` --------------------------------------------------------------------
+
+    def test_dot_dot_into_a_share_without_access_is_denied(self):
+        interface = self.interface_for(self.owner)
+        path = '/%s/../%s/private.txt' % (self.share.slug_or_id, self.elsewhere.slug_or_id)
+        self.assertEqual(interface.open(path, os.O_RDONLY, None), SFTP_PERMISSION_DENIED)
+        self.assertEqual(interface.stat(path), SFTP_PERMISSION_DENIED)
+
+    def test_dot_dot_to_the_root_names_no_share(self):
+        interface = self.interface_for(self.owner)
+        above = '/%s/..' % self.share.slug_or_id
+        self.assertEqual(interface.stat(above), SFTP_PERMISSION_DENIED)
+        self.assertEqual(interface.list_folder(above), SFTP_PERMISSION_DENIED)
+        self.assertEqual(interface.stat('/..'), SFTP_PERMISSION_DENIED)
+
+    def test_dot_dot_into_another_share_gets_that_shares_permissions(self):
+        """
+        /A/../B/x is /B/x, and is treated as exactly that: reachable when the
+        session has B, with B's permissions rather than A's.
+        """
+        self.grant(self.owner, Share.PERMISSION_VIEW, Share.PERMISSION_DOWNLOAD,
+                   share=self.elsewhere)
+        interface = self.interface_for(self.owner)
+        path = '/%s/../%s/private.txt' % (self.share.slug_or_id, self.elsewhere.slug_or_id)
+
+        self.assertEqual(self.read_all(interface, path), b'private data\n')
+        # Owning A grants nothing in B: view and download only.
+        self.assertEqual(interface.open(path, os.O_WRONLY | os.O_TRUNC, None),
+                         SFTP_PERMISSION_DENIED)
+        self.assertEqual(interface.remove(path), SFTP_PERMISSION_DENIED)
+        with open(self.private, 'rb') as f:
+            self.assertEqual(f.read(), b'private data\n')
+
+    # -- ordinary use -------------------------------------------------------------
+
+    def test_untidy_paths_inside_the_share_resolve(self):
+        interface = self.interface_for(self.owner)
+        share = self.share.slug_or_id
+        self.assertEqual(self.read_all(interface, '/%s/./docs//notes.txt' % share),
+                         b'notes here\n')
+        self.assertEqual(self.read_all(interface, '/%s/docs/../hello.txt' % share),
+                         b'Hello bioshare!\n')
+        self.assertEqual(self.read_all(interface, '//%s/hello.txt' % share),
+                         b'Hello bioshare!\n')
+        listing = interface.list_folder('/%s/docs/' % share)
+        self.assertEqual([attr.filename for attr in listing], ['notes.txt'])
+
+    def test_a_path_through_dot_dot_is_writable(self):
+        """docs/../fresh.txt is the share's own root, with no symlink in it."""
+        interface = self.interface_for(self.owner)
+        handle = interface.open('/%s/docs/../fresh.txt' % self.share.slug_or_id,
+                                os.O_WRONLY | os.O_CREAT, None)
+        self.assertIsInstance(handle, paramiko.SFTPHandle, handle)
+        handle.close()
+        self.assertTrue(os.path.exists(self.real('fresh.txt')))
+
+    def test_a_repeated_separator_is_a_single_separator(self):
+        """And what it names is logged as a path within the share."""
+        interface = self.interface_for(self.owner)
+        result = interface.mkdir('/%s//fresh' % self.share.slug_or_id, None)
+
+        self.assertEqual(result, SFTP_OK)
+        self.assertTrue(os.path.isdir(self.real('fresh')))
+        log = ShareLog.objects.get(share=self.share, action=ShareLog.ACTION_FOLDER_CREATED)
+        self.assertEqual(log.paths, ['fresh'])
+
+    def test_content_linked_from_inside_the_share_is_readable_not_writable(self):
+        """
+        A symlink that lives in the share and points into LINK_TO_DIRECTORIES
+        can be read through, and cannot be written through.
+        """
+        os.symlink(self.link_dir, self.real('reference'))
+        interface = self.interface_for(self.owner)
+
+        self.assertEqual(self.read_all(interface, self.path('reference/reference.txt')),
+                         b'reference data\n')
+        self.assertEqual(
+            interface.open(self.path('reference/new.txt'),
+                           os.O_WRONLY | os.O_CREAT, None),
+            SFTP_PERMISSION_DENIED)
+        self.assertFalse(os.path.exists(os.path.join(self.link_dir, 'new.txt')))
+
+    def test_a_missing_path_does_not_run_a_symlink_scan(self):
+        """
+        check_paths() -- a find over the whole share, and a save -- is for a
+        symlink inside the share that leads somewhere it should not. A path
+        that simply does not exist is answered without it.
+        """
+        interface = self.interface_for(self.owner)
+        with mock.patch.object(Share, 'check_paths') as check_paths:
+            self.assertStaysInShare(interface.stat(self.repeated_separator(self.outside_dir)))
+        check_paths.assert_not_called()
+
+    # -- the parser itself ---------------------------------------------------------
+
+    def test_how_a_client_path_is_taken_apart(self):
+        interface = self.interface_for(self.owner)
+        for path, expected in (
+            ('/share',                 ('share', '')),
+            ('/share/',                ('share', '')),
+            ('/share/a/b.txt',         ('share', 'a/b.txt')),
+            ('/share/a/',              ('share', 'a')),
+            ('/share//a',              ('share', 'a')),
+            ('//share/a',              ('share', 'a')),
+            ('/share//a/b',            ('share', 'a/b')),
+            ('/share/./a/./b',         ('share', 'a/b')),
+            ('/share/a/../b',          ('share', 'b')),
+            ('/share/a/../../other/b', ('other', 'b')),
+            ('/../share/a',            ('share', 'a')),
+            ('share/a',                ('share', 'a')),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(interface._split_path(path), expected)
+
+    def test_a_path_that_names_no_share_is_refused(self):
+        interface = self.interface_for(self.owner)
+        for path in ('', '/', '//', '/.', '/..', '/share/..', '/share/a/../..',
+                     '/share/\x00', '/sha\x00re/a'):
+            with self.subTest(path=path):
+                with self.assertRaises(PermissionDenied):
+                    interface._split_path(path)
