@@ -39,6 +39,15 @@ DATABASES = {
         # a 10s connect_timeout (so a degraded query can't pin a wsgi worker).
         # To change them, set OPTIONS here and they will be preserved, e.g.:
         # 'OPTIONS': {'connect_timeout': 10, 'options': '-c statement_timeout=30000'},
+        #
+        # CONN_MAX_AGE (seconds; Django's default is 0) governs the SFTP daemon
+        # as well as the web workers: the daemon retires a connection older
+        # than this before and after every SFTP request.  Keep it well under
+        # the hour scripts/check_idle_postgres.sh allows an idle connection.
+        # At 0 a connection is closed after each request that used it.  None
+        # keeps it for the whole SFTP session, where one terminated for being
+        # idle costs a failed request before it is replaced.
+        # 'CONN_MAX_AGE': 60,
     },
 }
 

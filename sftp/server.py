@@ -17,8 +17,83 @@ from paramiko.sftp_handle import SFTPHandle
 from bioshareX.utils import paths_contain
 from django.conf import settings
 from django.contrib.auth.models import User
+from django.db import connections
 
 SFTP_UPDATE_SHARE_MODIFIED_DATE_FREQUENCY_SECONDS = getattr(settings, 'SFTP_UPDATE_SHARE_MODIFIED_DATE_FREQUENCY_SECONDS',60)
+
+# Database connections
+#
+# Django opens a database connection per thread, the first time that thread
+# runs a query, and only ever closes one by itself around a web request.  This
+# daemon has no web requests: every SFTP connection is a pair of threads that
+# live for as long as the client stays connected -- paramiko's transport
+# thread, which runs the login, and the SFTP session's own thread, which runs
+# the requests.  Left alone, each holds its database connection for the life
+# of the session, and that goes wrong twice over:
+#
+#   * The connections sit idle.  Reading and writing file data never touches
+#     the database, so a session's connection is idle for as long as one large
+#     file takes to transfer, and the login thread's is never used again at
+#     all.  That is two idle connections per SFTP connection, counted
+#     against the limits scripts/check_idle_postgres.sh enforces.
+#
+#   * A connection that dies is never replaced.  Once the database side has
+#     closed it -- that script terminating connections idle for over an hour,
+#     or PostgreSQL restarting -- every permission check on that session fails
+#     with "connection already closed" until the client reconnects.  The file
+#     in flight completes, and every file after it is refused with nothing but
+#     "Failure".
+#
+# The two functions below are the daemon's stand-in for what Django does at
+# the edges of a web request.  Both leave a connection that is inside a
+# transaction alone: closing it would abandon the transaction, and Django
+# will not reconnect until the atomic block is left.  Nothing here holds a
+# transaction open across requests, so in practice that is what keeps the
+# test suite's per-test transaction intact.
+
+def _refresh_db_connections():
+    """
+    Close this thread's database connection if it is older than CONN_MAX_AGE,
+    or if it has hit an error and no longer answers, so that the next query
+    opens a new one -- the housekeeping django.db.close_old_connections()
+    does around a web request.
+
+    Run before and after every SFTP request (_SFTPServer_process_with_db_refresh).
+    Before, so that a request never starts on a connection older than
+    CONN_MAX_AGE -- which, with that set below the idle script's hour, every
+    connection the script has terminated is.  After, so that a connection is
+    not kept past that age while a transfer runs.  With CONN_MAX_AGE = 0 the
+    connection is closed after every request that used it; with None nothing
+    ages out, and a dead connection costs one failed request before it is
+    replaced.
+    """
+    for connection in connections.all(initialized_only=True):
+        if not connection.in_atomic_block:
+            connection.close_if_unusable_or_obsolete()
+
+def _close_db_connections():
+    """
+    Close this thread's database connections outright, whatever their age.
+
+    For a thread that is finished with the database: the transport thread
+    after each step of the login, and a session's thread as it ends.  Neither
+    has a later request coming whose refresh would close the connection, and a
+    thread that exits with one open does not release it then either -- it
+    stays open, idle, until the garbage collector gets to it.
+    """
+    for connection in connections.all(initialized_only=True):
+        if not connection.in_atomic_block:
+            connection.close()
+
+def _closes_db_connections(fn):
+    """Run `fn`, then _close_db_connections(), whether or not it raised."""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _close_db_connections()
+    return wrapper
 
 # Ceiling on live SSH transports. Every connection costs a file descriptor and
 # at least one thread, and neither is reclaimed until the client goes away, so
@@ -285,6 +360,9 @@ class SSHInterface(paramiko.ServerInterface):
             return 'password'
         return 'publickey,password'
 
+    # Both auth callbacks run on paramiko's transport thread, which has no
+    # further use for the database once the client is logged in.
+    @_closes_db_connections
     def check_auth_password(self, username, password):
         self._auth_attempts += 1
         if self._auth_attempts > self.MAX_AUTH_ATTEMPTS:
@@ -299,6 +377,7 @@ class SSHInterface(paramiko.ServerInterface):
             logging.info(u'Auth failed for %s' % username)
             return paramiko.AUTH_FAILED
 
+    @_closes_db_connections
     def check_auth_publickey(self, username, key):
         if self.get_user_by_key is None:
             return paramiko.AUTH_FAILED
@@ -652,13 +731,31 @@ def _SFTPServer_process(self, t, request_number, msg):
         return self._send_status(request_number, SFTP_OK)
     return self._send_status(request_number, SFTP_BAD_MESSAGE, 'Invalid handle')
 
+def _SFTPServer_process_with_db_refresh(self, t, request_number, msg):
+    """
+    Handle one SFTP request, with the database connection refreshed on either
+    side of it.  See _refresh_db_connections.
+
+    Every request a client makes comes through here, on the session's own
+    thread -- reads and writes included.  Those never query the database, but
+    during a long transfer they are the only requests there are, so they are
+    what closes the connection the preceding open left behind.  A thread
+    with no connection open pays for a loop over the configured databases
+    and nothing else.
+    """
+    _refresh_db_connections()
+    try:
+        return _SFTPServer_process(self, t, request_number, msg)
+    finally:
+        _refresh_db_connections()
+
 _SFTPServer_process_original = SFTPServer._process
 _SFTPHandle_close_original = SFTPHandle.close
 
 SFTPHandle.__init__ = _SFTPHandle___init__
 SFTPHandle.close = _SFTPHandle_close
 SFTPServer.finish_subsystem = _SFTPServer_finish_subsystem
-SFTPServer._process = _SFTPServer_process
+SFTPServer._process = _SFTPServer_process_with_db_refresh
 SFTPHandle.stat = _SFTPHandle_stat
 SFTPHandle.chattr = _SFTPHandle_chattr
 SFTPHandle.write = _SFTPHandle_write
@@ -680,6 +777,9 @@ SYMLINK_RECHECK_INTERVAL_SECONDS = getattr(settings, 'SFTP_SYMLINK_RECHECK_INTER
 SFTP_PERMISSION_CACHE_SECONDS = getattr(settings, 'SFTP_PERMISSION_CACHE_SECONDS', 60)
 
 class SFTPInterface (SFTPServerInterface):
+    # paramiko builds this on the transport thread, when the client asks for
+    # the sftp subsystem; loading the shares is that thread's last query.
+    @_closes_db_connections
     def __init__(self, server):
         self.server = server
         self.user = server.user
@@ -696,7 +796,19 @@ class SFTPInterface (SFTPServerInterface):
             self.shares[share.slug_or_id] = share
     def session_ended(self):
         SFTPServerInterface.session_ended(self)
-        Share.objects.filter(id__in=list(self.shares_accessed)).update(last_data_access=timezone.now())
+        # This is not a request, so nothing has refreshed the connection it
+        # runs on, and it is the last thing the session's thread does.
+        _refresh_db_connections()
+        try:
+            Share.objects.filter(id__in=list(self.shares_accessed)).update(last_data_access=timezone.now())
+        except Exception:
+            # _SFTPServer_finish_subsystem calls this before it closes the
+            # session's file handles, and paramiko discards whatever that
+            # raises.  Failing to record an access time must not be what
+            # leaves those handles open.
+            logging.exception('Error recording last data access at the end of an SFTP session')
+        finally:
+            _close_db_connections()
     def _split_path(self, path):
         """
         Take a client path apart: '/<share>/<subpath>' -> (share key, subpath).
