@@ -49,6 +49,68 @@ SFTP_KEEPALIVE_SECONDS = getattr(settings, 'SFTP_KEEPALIVE_SECONDS', 60)
 # rclone's VFS layer make.
 SFTP_WRITE_BUFFER_SIZE = getattr(settings, 'SFTP_WRITE_BUFFER_SIZE', 256 * 1024)
 
+# How many files one connection may hold open at once, counted across all of
+# its channels.  Every open file is a descriptor from the single pool the whole
+# daemon shares with its sockets, so this is what keeps one connection's share
+# of that pool bounded.  The bound on the daemon as a whole is this times
+# SFTP_MAX_SESSIONS; keep that under the process's descriptor limit.  0 means
+# no limit.
+SFTP_MAX_OPEN_FILES_PER_SESSION = getattr(settings, 'SFTP_MAX_OPEN_FILES_PER_SESSION', 256)
+
+# open() flags that can create a file, or change or empty one that exists.  An
+# open carrying any of them is treated as a modification of the share whatever
+# its access mode says -- O_TRUNC, O_CREAT and O_APPEND are independent of it.
+_MODIFYING_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
+
+
+class _OpenFileLimit(object):
+    """
+    Counts the files one connection has open, up to
+    SFTP_MAX_OPEN_FILES_PER_SESSION.
+
+    Each of a connection's channels gets its own SFTPInterface, but they all
+    share the connection's SSHInterface, which is where this lives -- so the
+    count is per connection however many channels it opens.  Channels run in
+    their own threads, hence the lock.
+    """
+
+    def __init__(self, limit=None):
+        self.limit = SFTP_MAX_OPEN_FILES_PER_SESSION if limit is None else limit
+        self.count = 0
+        # How many opens have been turned away, so the first can be logged
+        # without a client that keeps trying filling the log.
+        self.refused = 0
+        self._lock = threading.Lock()
+
+    def acquire(self):
+        """Take a slot. False if the connection already has its limit open."""
+        with self._lock:
+            if self.limit and self.count >= self.limit:
+                self.refused += 1
+                return False
+            self.count += 1
+            return True
+
+    def release(self):
+        with self._lock:
+            if self.count > 0:
+                self.count -= 1
+
+
+def _open_file(path, flags, mode, fstr, buffering):
+    """
+    os.open(path, flags, mode), wrapped as the buffered file `fstr` describes.
+
+    The descriptor is opened by the file object's own opener rather than handed
+    to os.fdopen afterwards, so that the file object owns it from the start: if
+    it cannot be wrapped -- a directory opens read-only but is not a file --
+    the descriptor is closed again before the error is raised.
+
+    `flags` are the client's and are what reach os.open.  The flags Python
+    derives from `fstr` (which for 'wb' would create and truncate) are ignored.
+    """
+    return open(path, fstr, buffering, opener=lambda _path, _flags: os.open(path, flags, mode))
+
 class BioshareSFTPServer(object):
     """
     Create an SFTP server which serves the files in `root` and authenticates
@@ -276,6 +338,8 @@ class SSHInterface(paramiko.ServerInterface):
         self.get_user_by_key = get_user_by_key
         self._auth_attempts = 0
         self._publickey_attempts = 0
+        # One count of open files for the connection; see _OpenFileLimit.
+        self.open_files = _OpenFileLimit()
 
     def get_allowed_auths(self, username):
         # paramiko's default advertises password only, so clients never try a
@@ -502,7 +566,7 @@ def _SFTPHandle_write(self, offset, data):
                 self.__tell = offset
         writefile.write(data)
         # Deliberately not flushed here.  Flushing every block defeated the
-        # buffering os.fdopen sets up in open(); the buffer is drained on close
+        # buffering set up in open(); the buffer is drained on close
         # instead, and _SFTPHandle_close makes sure a failure there still
         # reaches the client.
     except IOError as e:
@@ -530,8 +594,12 @@ def _SFTPHandle_read(self, offset, length):
     :param int length: number of bytes to attempt to read.
     :return: data read from the file, or an SFTP error code, as a `str`.
     """
-    if Share.PERMISSION_VIEW not in self.permissions:
-        raise PermissionDenied()
+    # Reading needs view and download, whatever the handle was opened for.
+    # open() asks a modifying open for view and write only, so download is
+    # checked here, where the bytes are read.
+    if (Share.PERMISSION_VIEW not in self.permissions
+            or Share.PERMISSION_DOWNLOAD not in self.permissions):
+        return paramiko.SFTP_PERMISSION_DENIED
     readfile = getattr(self, 'readfile', None)
     if readfile is None:
         return SFTP_OP_UNSUPPORTED
@@ -583,7 +651,15 @@ def _SFTPHandle_close(self):
     finally:
         # Release the descriptor even if the flush failed.  If this raises too
         # it is the same underlying error, and it still reaches the client.
-        _SFTPHandle_close_original(self)
+        try:
+            _SFTPHandle_close_original(self)
+        finally:
+            # ...and give the connection back its slot (see _OpenFileLimit),
+            # once however many times the handle is closed.
+            release_slot = getattr(self, 'release_slot', None)
+            if release_slot is not None:
+                self.release_slot = None
+                release_slot()
 
 def _SFTPServer_finish_subsystem(self):
     """
@@ -666,8 +742,9 @@ SFTPHandle.read = _SFTPHandle_read
 
 SYMLINK_RECHECK_INTERVAL_SECONDS = getattr(settings, 'SFTP_SYMLINK_RECHECK_INTERVAL_SECONDS', 300)
 
-# How long a share's permission set and lock flag may be reused within one
-# session before being re-read.  Every open() and every permissions_required
+# How long a share's permission set, and the columns of the share it depends
+# on (see _refresh_share_state), may be reused within one session before being
+# re-read.  Every open() and every permissions_required
 # operation ran a fresh guardian lookup, so transferring 10,000 files cost on
 # the order of 10,000 permission queries -- the main reason a many-small-files
 # transfer is slower over SFTP than over rsync.  Memoising collapses that to
@@ -690,8 +767,11 @@ class SFTPInterface (SFTPServerInterface):
         # share.id -> (timezone.now() at the lookup, permission list).  See
         # SFTP_PERMISSION_CACHE_SECONDS.
         self._permissions_checked = {}
-        # share.id -> timezone.now() at the last lock-flag re-read.
-        self._lock_checked = {}
+        # share.id -> timezone.now() at the last re-read of the share's own
+        # columns.  See _refresh_share_state.
+        self._state_checked = {}
+        # Shared with the connection's other channels; see _OpenFileLimit.
+        self._open_files = getattr(server, 'open_files', None) or _OpenFileLimit()
         for share in Share.user_queryset(self.user,include_stats=False):
             self.shares[share.slug_or_id] = share
     def session_ended(self):
@@ -752,42 +832,74 @@ class SFTPInterface (SFTPServerInterface):
         last_checked = self._symlink_checked.get(share.id)
         if not last_checked or (now - last_checked).total_seconds() > SYMLINK_RECHECK_INTERVAL_SECONDS:
             if share.symlinks_found:
-                share.check_paths()
+                self._check_paths(share)
             self._symlink_checked[share.id] = now
-        self._refresh_lock_state(share)
+        self._refresh_share_state(share)
         if share.locked:
             raise PermissionDenied('Share is locked.  Contact the application administrator.')
         return share
-    def _refresh_lock_state(self, share):
+    def _check_paths(self, share):
         """
-        Re-read `share.locked` from the database, at most once per
-        SFTP_PERMISSION_CACHE_SECONDS.
+        Run the symlink scan for `share`, on the row as it is now.
+
+        check_paths() saves the whole row.  The Share objects in self.shares
+        were loaded when the session connected, so saving one of those would
+        write every column back as it was then.  The scan runs on a copy read
+        at this moment instead, and what it found is carried over to the
+        session's own.
+        """
+        current = Share.objects.filter(id=share.id).first()
+        if current is None:
+            logging.warning('Share disappeared during an SFTP session: %s', share.id)
+            share.locked = True
+            return
+        current.check_paths()
+        share.locked = current.locked
+        share.symlinks_found = current.symlinks_found
+        share.illegal_path_found = current.illegal_path_found
+
+    # The columns of a Share that a session acts on: whether it is served at
+    # all, what its permissions come out as, and where its files are.
+    _REFRESHED_FIELDS = ('locked', 'read_only', 'secure', 'owner_id', 'filesystem_id')
+
+    def _refresh_share_state(self, share):
+        """
+        Re-read from the database the columns of `share` this session acts on,
+        at most once per SFTP_PERMISSION_CACHE_SECONDS.
 
         The Share objects in self.shares are loaded once, when the session
-        starts, so their `locked` flag is whatever it was at connect time.  The
-        only thing that updated it mid-session was check_paths() finding an
-        illegal symlink, and that runs only for shares that already have
-        symlinks.  For everything else an administrator locking a share had no
-        effect at all on a session already in progress.
+        starts, and a session can stay connected for days.  Without this it
+        would go on using the lock flag, the read-only and secure settings, the
+        owner and the filesystem the share had when it connected.
 
-        That matters more now that permissions are cached: locking is the
+        `locked` matters most now that permissions are cached: locking is the
         immediate escape hatch that makes a bounded staleness window on
         permissions acceptable, so it has to actually be immediate -- or at
         least no staler than the cache it backstops.
         """
         now = timezone.now()
-        last_checked = self._lock_checked.get(share.id)
+        last_checked = self._state_checked.get(share.id)
         if last_checked and (now - last_checked).total_seconds() < SFTP_PERMISSION_CACHE_SECONDS:
             return
-        self._lock_checked[share.id] = now
-        locked = Share.objects.filter(id=share.id).values_list('locked', flat=True).first()
-        if locked is None:
+        self._state_checked[share.id] = now
+        current = Share.objects.filter(id=share.id).values(*self._REFRESHED_FIELDS).first()
+        if current is None:
             # The row is gone underneath us.  Deny rather than carry on against
             # a share that no longer exists.
             logging.warning('Share disappeared during an SFTP session: %s', share.id)
             share.locked = True
-        else:
-            share.locked = locked
+            return
+        changed = False
+        for field, value in current.items():
+            if getattr(share, field) != value:
+                # For owner_id and filesystem_id this also drops the related
+                # object Django had cached, so the next use fetches the new one.
+                setattr(share, field, value)
+                changed = True
+        if changed:
+            # Permissions are derived from these columns, so the memo in
+            # _share_permissions is out of date as well.
+            self._permissions_checked.pop(share.id, None)
     def _share_permissions(self, share):
         """
         This user's permissions on `share`, re-read at most once per
@@ -816,7 +928,11 @@ class SFTPInterface (SFTPServerInterface):
     def _get_subpath(self, path): # takes /<share_id>/subpath
         return self._split_path(path)[1]
     def _create_log(self, path, action, text): # takes /<share_id>/subpath for path
-        ShareLog.create(share=self._get_share(path),user=self.user,action=action,paths=[self._get_subpath(path)], text=text)
+        # share_updated=False: updating the share from here would save the whole
+        # row from this session's copy of it, which dates from when the session
+        # connected.  Every caller runs _path_modified first, and that moves the
+        # modified date with an UPDATE of that one column.
+        ShareLog.create(share=self._get_share(path),user=self.user,action=action,paths=[self._get_subpath(path)], text=text, share_updated=False)
     def _get_bioshare_path_permissions(self,path):
         share = self._get_share(path)
         self.shares_accessed.add(share.id)
@@ -851,7 +967,7 @@ class SFTPInterface (SFTPServerInterface):
         # parent of every share.
         allowed_roots = [share.get_realpath()] + list(getattr(settings, 'LINK_TO_DIRECTORIES', []))
         if not paths_contain(allowed_roots,realpath):
-            share.check_paths()
+            self._check_paths(share)
             raise PermissionDenied("Encountered a path outside the share")
         return realpath
 #         print self.ROOT + self.canonicalize(path)
@@ -932,56 +1048,62 @@ class SFTPInterface (SFTPServerInterface):
     @sftp_response
     def open(self, path, flags, attr):
         permissions = self._get_bioshare_path_permissions(path)
-        IS_WRITE = flags & os.O_CREAT or flags & os.O_WRONLY or flags & os.O_RDWR or flags & os.O_APPEND
-        if not ((not IS_WRITE and Share.PERMISSION_VIEW in permissions and Share.PERMISSION_DOWNLOAD in permissions) or  (IS_WRITE and Share.PERMISSION_WRITE in permissions and Share.PERMISSION_VIEW in permissions)):
-#         if Share.PERMISSION_WRITE not in permissions:
+        # A plain read needs view and download.  Anything else -- see
+        # _MODIFYING_FLAGS -- needs view and write, and counts as a
+        # modification of the share.  (Reading through the handle is checked
+        # again, for download, in _SFTPHandle_read.)
+        modifies = bool(flags & _MODIFYING_FLAGS)
+        if modifies:
+            required = (Share.PERMISSION_VIEW, Share.PERMISSION_WRITE)
+        else:
+            required = (Share.PERMISSION_VIEW, Share.PERMISSION_DOWNLOAD)
+        if not all(permission in permissions for permission in required):
             raise PermissionDenied()
-        if flags & os.O_CREAT or flags & os.O_WRONLY or flags & os.O_RDWR or flags & os.O_APPEND:
+        if modifies:
             self._path_modified(path)
         path = self._realpath(path)
+        if flags & os.O_WRONLY:
+            fstr = 'ab' if flags & os.O_APPEND else 'wb'
+        elif flags & os.O_RDWR:
+            fstr = 'a+b' if flags & os.O_APPEND else 'r+b'
+        else:
+            # O_RDONLY (== 0)
+            fstr = 'rb'
+        # Uploads get a buffer bigger than the client's block size; see
+        # SFTP_WRITE_BUFFER_SIZE.  Read-write modes keep the default, since
+        # a large buffer there would penalise seeking clients.
+        buffering = SFTP_WRITE_BUFFER_SIZE if fstr in ('wb', 'ab') else -1
+        mode = getattr(attr, 'st_mode', None)
+        if mode is None:
+            # os.open() defaults to 0777 which is
+            # an odd default mode for files
+            mode = o666
+        if not self._open_files.acquire():
+            if self._open_files.refused == 1:
+                logging.warning('SFTP connection for %s has reached its limit of %s open files',
+                                self.user, self._open_files.limit)
+            return paramiko.SFTP_FAILURE
         try:
-            binary_flag = getattr(os, 'O_BINARY', 0)
-            flags |= binary_flag
-            mode = getattr(attr, 'st_mode', None)
-            if mode is not None:
-                fd = os.open(path, flags, mode)
-            else:
-                # os.open() defaults to 0777 which is
-                # an odd default mode for files
-                fd = os.open(path, flags, o666)
+            f = _open_file(path, flags | getattr(os, 'O_BINARY', 0), mode, fstr, buffering)
         except OSError as e:
+            self._open_files.release()
             return SFTPServer.convert_errno(e.errno)
-        try:
-            if (flags & os.O_CREAT) and (attr is not None):
+        except BaseException:
+            self._open_files.release()
+            raise
+        if (flags & os.O_CREAT) and (attr is not None):
+            # The file is open either way; attributes that cannot be applied
+            # are logged, not a reason to fail the open.
+            try:
                 attr._flags &= ~attr.FLAG_PERMISSIONS
                 SFTPServer.set_file_attr(path, attr)
-            if flags & os.O_WRONLY:
-                if flags & os.O_APPEND:
-                    fstr = 'ab'
-                else:
-                    fstr = 'wb'
-            elif flags & os.O_RDWR:
-                if flags & os.O_APPEND:
-                    fstr = 'a+b'
-                else:
-                    fstr = 'r+b'
-            else:
-                # O_RDONLY (== 0)
-                fstr = 'rb'
-        except Exception as e:
-            logging.error('Error setting file flags: %s', e)
-        try:
-            # Uploads get a buffer bigger than the client's block size; see
-            # SFTP_WRITE_BUFFER_SIZE.  Read-write modes keep the default, since
-            # a large buffer there would penalise seeking clients.
-            buffering = SFTP_WRITE_BUFFER_SIZE if fstr in ('wb', 'ab') else -1
-            f = os.fdopen(fd, fstr, buffering)
-        except OSError as e:
-            return SFTPServer.convert_errno(e.errno)
+            except Exception as e:
+                logging.error('Error setting file flags: %s', e)
         fobj = SFTPHandle(flags,permissions=permissions)
         fobj.filename = path
         fobj.readfile = f
         fobj.writefile = f
+        fobj.release_slot = self._open_files.release
         return fobj
     @sftp_response
     @permissions_required([Share.PERMISSION_DELETE])

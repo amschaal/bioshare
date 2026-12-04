@@ -1,7 +1,7 @@
 """
 Tests for the paramiko SFTP daemon in sftp/server.py.
 
-Five concerns are covered here:
+Seven concerns are covered here:
 
   * **Availability** -- the accept loop in ``BioshareSFTPServer.serve_forever``
     is the single acceptor for the whole daemon, and ``startup.sh`` backgrounds
@@ -28,6 +28,16 @@ Five concerns are covered here:
     before use so that the subpath always resolves within that share. These
     tests cover repeated separators, ``.`` and ``..`` for every operation.
 
+  * **Opening files** -- what an open() needs depends on what its flags can
+    do: a plain read needs view and download, anything that can create, change
+    or empty a file needs view and write, and reading through any handle needs
+    download. An open that fails gives its descriptor back, and a connection
+    can hold only so many files open at once.
+
+  * **Share state** -- a session loads its shares when it connects. These tests
+    check that it goes on acting on each share as it is now, and that nothing
+    it does writes the row back as it was then.
+
 They live in bioshareX/ rather than sftp/ so ``manage.py test bioshareX`` picks
 them up; the sftp package is not in INSTALLED_APPS.
 
@@ -42,6 +52,7 @@ import logging
 import os
 import shutil
 import tempfile
+import unittest
 from unittest import mock
 
 import paramiko
@@ -52,7 +63,7 @@ from guardian.shortcuts import remove_perm
 from paramiko.sftp import (CMD_CLOSE, SFTP_BAD_MESSAGE, SFTP_FAILURE, SFTP_OK,
                            SFTP_OP_UNSUPPORTED, SFTP_PERMISSION_DENIED)
 
-from bioshareX.models import Share, ShareLog, SSHKey
+from bioshareX.models import Filesystem, Share, ShareLog, SSHKey
 from bioshareX.test_base import ShareTestBase, make_public_key
 from sftp import server as sftp_server
 from sftp.server import BioshareSFTPServer, PermissionDenied, SSHInterface
@@ -541,7 +552,7 @@ class TestPermissionCaching(_SFTPInterfaceTestCase):
 class TestLockStateFreshness(_SFTPInterfaceTestCase):
     """
     A session's Share objects are loaded once at connect time, so before
-    _refresh_lock_state an administrator locking a share had no effect at all
+    _refresh_share_state an administrator locking a share had no effect at all
     on a transfer already in progress.
     """
 
@@ -656,14 +667,14 @@ class TestUploadBuffering(_SFTPInterfaceTestCase):
         the scattered small reads sshfs and rclone's VFS layer make.
         """
         buffering = []
-        real_fdopen = os.fdopen
+        real_open_file = sftp_server._open_file
 
-        def record(fd, mode, *args):
-            if mode in ('rb', 'wb'):
-                buffering.append((mode, args[0] if args else None))
-            return real_fdopen(fd, mode, *args)
+        def record(path, flags, mode, fstr, size):
+            if fstr in ('rb', 'wb'):
+                buffering.append((fstr, size))
+            return real_open_file(path, flags, mode, fstr, size)
 
-        with mock.patch.object(sftp_server.os, 'fdopen', record):
+        with mock.patch.object(sftp_server, '_open_file', record):
             self.open_handle('hello.txt', os.O_RDONLY, user=self.downloader).close()
             self.open_for_write()[0].close()
 
@@ -1437,3 +1448,492 @@ class TestPathHandling(_SFTPInterfaceTestCase):
             with self.subTest(path=path):
                 with self.assertRaises(PermissionDenied):
                     interface._split_path(path)
+
+
+class _OpenTestCase(_SFTPInterfaceTestCase):
+    """Helpers for the tests that open files."""
+
+    CONTENT = b'Hello bioshare!\n'
+
+    def real(self, subpath='hello.txt'):
+        return os.path.join(self.share.get_path(), subpath)
+
+    def open(self, interface, subpath='hello.txt', flags=os.O_RDONLY, attr=None):
+        """interface.open(), closing whatever it returns when the test ends."""
+        result = interface.open(self.path(subpath), flags, attr)
+        if isinstance(result, paramiko.SFTPHandle):
+            self.addCleanup(self.close_quietly, result)
+        return result
+
+    @staticmethod
+    def close_quietly(handle):
+        try:
+            handle.close()
+        except Exception:
+            pass  # already closed by the test itself
+
+    def assertOpened(self, result):
+        self.assertIsInstance(result, paramiko.SFTPHandle, 'open() returned %r' % (result,))
+        return result
+
+    def content(self, subpath='hello.txt'):
+        with open(self.real(subpath), 'rb') as f:
+            return f.read()
+
+
+class TestWhatAnOpenNeeds(_OpenTestCase):
+    """
+    A plain read needs view and download. An open whose flags can create,
+    change or empty a file -- write, read-write, create, append or truncate,
+    in any combination -- needs view and write, and counts as a modification
+    of the share.
+    """
+
+    MODIFYING = (
+        ('write', os.O_WRONLY),
+        ('read-write', os.O_RDWR),
+        ('create', os.O_RDONLY | os.O_CREAT),
+        ('append', os.O_RDONLY | os.O_APPEND),
+        ('truncate', os.O_RDONLY | os.O_TRUNC),
+        ('write, create and truncate', os.O_WRONLY | os.O_CREAT | os.O_TRUNC),
+    )
+
+    def test_a_plain_read_needs_view_and_download(self):
+        self.assertEqual(self.open(self.interface_for(self.viewer)), SFTP_PERMISSION_DENIED)
+        self.assertEqual(self.open(self.interface_for(self.writer)), SFTP_PERMISSION_DENIED)
+        handle = self.assertOpened(self.open(self.interface_for(self.downloader)))
+        self.assertEqual(handle.read(0, 1024), self.CONTENT)
+
+    def test_every_modifying_flag_needs_write(self):
+        interface = self.interface_for(self.downloader)
+        for name, flags in self.MODIFYING:
+            with self.subTest(flags=name):
+                self.assertEqual(self.open(interface, flags=flags), SFTP_PERMISSION_DENIED)
+                self.assertEqual(self.content(), self.CONTENT)
+
+    def test_every_modifying_flag_is_allowed_with_view_and_write(self):
+        interface = self.interface_for(self.writer)
+        for name, flags in self.MODIFYING:
+            with self.subTest(flags=name):
+                self.assertOpened(self.open(interface, flags=flags))
+
+    def test_truncate_with_a_read_only_access_mode_needs_write(self):
+        """The access mode says read; the flag still empties the file."""
+        interface = self.interface_for(self.downloader)
+        result = self.open(interface, flags=os.O_RDONLY | os.O_TRUNC)
+        self.assertEqual(result, SFTP_PERMISSION_DENIED)
+        self.assertEqual(self.content(), self.CONTENT)
+
+    def test_an_open_that_truncates_counts_as_a_modification(self):
+        was = timezone.now() - datetime.timedelta(days=1)
+        Share.objects.filter(id=self.share.id).update(updated=was)
+
+        self.assertOpened(self.open(self.interface_for(self.writer),
+                                    flags=os.O_RDONLY | os.O_TRUNC))
+
+        self.assertEqual(self.content(), b'')
+        self.share.refresh_from_db()
+        self.assertGreater(self.share.updated, was)
+
+    def test_a_plain_read_does_not_count_as_a_modification(self):
+        was = timezone.now() - datetime.timedelta(days=1)
+        Share.objects.filter(id=self.share.id).update(updated=was)
+
+        self.assertOpened(self.open(self.interface_for(self.downloader)))
+
+        self.share.refresh_from_db()
+        self.assertEqual(self.share.updated, was)
+
+
+class TestReadingNeedsDownload(_OpenTestCase):
+    """
+    Reading through a handle needs view and download, whatever the handle was
+    opened for. The base class's writer holds view and write only.
+    """
+
+    def test_a_read_write_handle_writes_but_does_not_read_without_download(self):
+        handle = self.assertOpened(self.open(self.interface_for(self.writer), flags=os.O_RDWR))
+        self.assertEqual(handle.read(0, 1024), SFTP_PERMISSION_DENIED)
+        self.assertEqual(handle.write(0, b'J'), SFTP_OK)
+        handle.close()
+        self.assertEqual(self.content(), b'Jello bioshare!\n')
+
+    def test_a_handle_opened_with_create_does_not_read_without_download(self):
+        handle = self.assertOpened(self.open(self.interface_for(self.writer),
+                                             flags=os.O_RDONLY | os.O_CREAT))
+        self.assertEqual(handle.read(0, 1024), SFTP_PERMISSION_DENIED)
+
+    def test_a_handle_opened_with_append_does_not_read_without_download(self):
+        handle = self.assertOpened(self.open(self.interface_for(self.writer),
+                                             flags=os.O_RDWR | os.O_APPEND))
+        self.assertEqual(handle.read(0, 1024), SFTP_PERMISSION_DENIED)
+
+    def test_a_read_write_handle_reads_with_download(self):
+        self.grant(self.writer, Share.PERMISSION_DOWNLOAD)
+        handle = self.assertOpened(self.open(self.interface_for(self.writer), flags=os.O_RDWR))
+        self.assertEqual(handle.read(0, 1024), self.CONTENT)
+
+    def test_a_read_only_handle_reads_with_download(self):
+        handle = self.assertOpened(self.open(self.interface_for(self.downloader)))
+        self.assertEqual(handle.read(0, 5), b'Hello')
+        self.assertEqual(handle.read(6, 8), b'bioshare')
+
+
+def open_descriptors():
+    return len(os.listdir('/proc/self/fd'))
+
+
+@unittest.skipUnless(os.path.isdir('/proc/self/fd'), 'counts descriptors through /proc')
+class TestAnOpenGivesItsDescriptorBack(_OpenTestCase):
+    """
+    Every open() takes a file descriptor from the one pool the whole daemon
+    shares. Whatever the outcome -- a handle that is later closed, or an
+    error -- the process holds no more descriptors afterwards than before.
+    """
+
+    def assertNoDescriptorsKept(self, attempt, times=20):
+        attempt()  # once first: anything opened lazily on a first call is not ours
+        before = open_descriptors()
+        for _ in range(times):
+            attempt()
+        self.assertEqual(open_descriptors(), before)
+
+    def test_a_directory_cannot_be_opened_as_a_file(self):
+        interface = self.interface_for(self.downloader)
+
+        def attempt():
+            self.assertEqual(interface.open(self.path('docs'), os.O_RDONLY, None), SFTP_FAILURE)
+
+        self.assertNoDescriptorsKept(attempt)
+
+    def test_the_share_itself_cannot_be_opened_as_a_file(self):
+        interface = self.interface_for(self.downloader)
+        root = '/%s' % self.share.slug_or_id
+
+        def attempt():
+            self.assertEqual(interface.open(root, os.O_RDONLY, None), SFTP_FAILURE)
+
+        self.assertNoDescriptorsKept(attempt)
+
+    def test_a_missing_file(self):
+        interface = self.interface_for(self.downloader)
+
+        def attempt():
+            self.assertEqual(interface.open(self.path('nope.txt'), os.O_RDONLY, None),
+                             paramiko.SFTP_NO_SUCH_FILE)
+
+        self.assertNoDescriptorsKept(attempt)
+
+    def test_a_file_opened_and_closed(self):
+        interface = self.interface_for(self.downloader)
+
+        def attempt():
+            self.assertOpened(interface.open(self.path(), os.O_RDONLY, None)).close()
+
+        self.assertNoDescriptorsKept(attempt)
+
+    def test_attributes_that_cannot_be_applied_do_not_fail_the_open(self):
+        """
+        A client may send attributes with a create. If applying them fails the
+        file is still open and usable, the failure is logged, and closing the
+        handle releases it as usual.
+        """
+        interface = self.interface_for(self.writer)
+        refused = OSError(errno.EPERM, 'Operation not permitted')
+
+        def attempt():
+            with mock.patch.object(sftp_server.SFTPServer, 'set_file_attr', side_effect=refused):
+                with self.assertLogs(level='ERROR') as logs:
+                    handle = interface.open(self.path('created.bin'),
+                                            os.O_WRONLY | os.O_CREAT, attrs(mtime=A_TIME))
+            self.assertOpened(handle)
+            self.assertIn('Error setting file flags', logs.output[0])
+            self.assertEqual(handle.write(0, b'data'), SFTP_OK)
+            handle.close()
+
+        self.assertNoDescriptorsKept(attempt, times=5)
+        self.assertEqual(self.content('created.bin'), b'data')
+
+
+class TestOpenFileLimit(_OpenTestCase):
+    """
+    A connection may hold SFTP_MAX_OPEN_FILES_PER_SESSION files open at once,
+    counted across all of its channels. An open beyond that is refused until
+    one of the others is closed.
+    """
+
+    def limited_to(self, limit, user=None):
+        with mock.patch.object(sftp_server, 'SFTP_MAX_OPEN_FILES_PER_SESSION', limit):
+            return self.interface_for(user or self.downloader)
+
+    def test_an_open_beyond_the_limit_is_refused(self):
+        interface = self.limited_to(3)
+        for _ in range(3):
+            self.assertOpened(self.open(interface))
+        with self.assertLogs(level='WARNING') as logs:
+            self.assertEqual(self.open(interface), SFTP_FAILURE)
+        self.assertIn('open files', logs.output[0])
+
+    def test_the_refusal_is_logged_once_per_connection(self):
+        interface = self.limited_to(1)
+        self.assertOpened(self.open(interface))
+        with self.assertLogs(level='WARNING'):
+            self.assertEqual(self.open(interface), SFTP_FAILURE)
+        with self.assertNoLogs(level='WARNING'):
+            self.assertEqual(self.open(interface), SFTP_FAILURE)
+
+    def test_closing_a_file_makes_room_for_another(self):
+        interface = self.limited_to(2)
+        first = self.assertOpened(self.open(interface))
+        self.assertOpened(self.open(interface))
+        with self.assertLogs(level='WARNING'):
+            self.assertEqual(self.open(interface), SFTP_FAILURE)
+
+        first.close()
+
+        self.assertOpened(self.open(interface))
+
+    def test_closing_a_file_twice_makes_room_only_once(self):
+        interface = self.limited_to(2)
+        first = self.assertOpened(self.open(interface))
+        self.assertOpened(self.open(interface))
+        first.close()
+        self.close_quietly(first)
+
+        self.assertOpened(self.open(interface))
+        with self.assertLogs(level='WARNING'):
+            self.assertEqual(self.open(interface), SFTP_FAILURE)
+
+    def test_an_open_that_fails_does_not_count(self):
+        interface = self.limited_to(2)
+        for _ in range(5):
+            self.assertEqual(self.open(interface, 'nope.txt'), paramiko.SFTP_NO_SUCH_FILE)
+            self.assertEqual(self.open(interface, 'docs'), SFTP_FAILURE)
+            self.assertEqual(self.open(interface, flags=os.O_WRONLY), SFTP_PERMISSION_DENIED)
+        self.assertOpened(self.open(interface))
+        self.assertOpened(self.open(interface))
+
+    def test_the_count_is_shared_by_a_connections_channels(self):
+        """Each channel has its own SFTPInterface; the connection is what is counted."""
+        connection = _FakeSession(self.downloader)
+        connection.open_files = sftp_server._OpenFileLimit(2)
+        one = sftp_server.SFTPInterface(connection)
+        another = sftp_server.SFTPInterface(connection)
+
+        self.assertOpened(self.open(one))
+        self.assertOpened(self.open(another))
+        with self.assertLogs(level='WARNING'):
+            self.assertEqual(self.open(one), SFTP_FAILURE)
+        self.assertEqual(self.open(another), SFTP_FAILURE)
+
+    def test_connections_are_counted_separately(self):
+        one = SSHInterface(get_user=lambda username, password: None)
+        another = SSHInterface(get_user=lambda username, password: None)
+        self.assertIsInstance(one.open_files, sftp_server._OpenFileLimit)
+        self.assertIsNot(one.open_files, another.open_files)
+
+    def test_zero_means_no_limit(self):
+        interface = self.limited_to(0)
+        for _ in range(20):
+            self.assertOpened(self.open(interface))
+
+
+class TestSessionActsOnTheShareAsItIsNow(_OpenTestCase):
+    """
+    A session's Share objects are loaded when it connects, and a session can
+    stay connected for days. The columns it acts on -- lock, read-only, secure,
+    owner and filesystem -- are re-read at most once per
+    SFTP_PERMISSION_CACHE_SECONDS, alongside the permissions that depend on
+    them. See _refresh_share_state.
+
+    Changes are made here with update(), which leaves the session's own
+    in-memory Share untouched, as a change made through the web UI does.
+    """
+
+    def change(self, **columns):
+        Share.objects.filter(id=self.share.id).update(**columns)
+
+    def test_a_share_made_read_only_stops_taking_writes(self):
+        interface = self.interface_for(self.writer)
+        self.assertEqual(interface.mkdir(self.path('before'), None), SFTP_OK)
+
+        self.change(read_only=True)
+
+        with self.no_cache():
+            self.assertEqual(interface.mkdir(self.path('after'), None), SFTP_PERMISSION_DENIED)
+        self.assertFalse(os.path.exists(self.real('after')))
+
+    def test_a_share_made_secure_stops_serving_its_public_access(self):
+        # Not secure: anyone who can see the share may download from it.
+        self.change(secure=False)
+        interface = self.interface_for(self.viewer)
+        self.assertOpened(self.open(interface))
+
+        self.change(secure=True)
+
+        with self.no_cache():
+            self.assertEqual(self.open(interface), SFTP_PERMISSION_DENIED)
+
+    def test_a_share_given_to_a_new_owner_stops_serving_the_old_one_as_owner(self):
+        interface = self.interface_for(self.owner)
+        self.assertEqual(interface.mkdir(self.path('before'), None), SFTP_OK)
+
+        self.change(owner=self.other)
+
+        with self.no_cache():
+            self.assertEqual(interface.mkdir(self.path('after'), None), SFTP_PERMISSION_DENIED)
+            self.assertEqual(self.open(interface), SFTP_PERMISSION_DENIED)
+
+    def test_a_change_is_not_held_back_by_the_permission_memo(self):
+        """
+        Permissions are derived from these columns, so when one of them is
+        found to have changed the memoised permissions go with it.
+        """
+        interface = self.interface_for(self.writer)
+        self.assertIn(Share.PERMISSION_WRITE,
+                      interface._get_bioshare_path_permissions(self.path()))
+        self.change(read_only=True)
+
+        interface._state_checked.clear()  # the state is due a re-read; the memo is not
+
+        self.assertNotIn(Share.PERMISSION_WRITE,
+                         interface._get_bioshare_path_permissions(self.path()))
+
+    def test_within_the_window_the_state_is_not_re_read(self):
+        interface = self.interface_for(self.writer)
+        interface._get_bioshare_path_permissions(self.path())
+        self.change(read_only=True)
+        with self.assertNumQueries(0):
+            self.assertIn(Share.PERMISSION_WRITE,
+                          interface._get_bioshare_path_permissions(self.path()))
+
+    def test_a_share_moved_to_another_filesystem_is_followed_there(self):
+        elsewhere = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, elsewhere, ignore_errors=True)
+        other_filesystem = Filesystem.objects.create(
+            name='otherfs', description='another filesystem', path=elsewhere,
+            type=Filesystem.TYPE_STANDARD)
+        interface = self.interface_for(self.owner)
+        self.assertEqual(interface.mkdir(self.path('before'), None), SFTP_OK)
+
+        # Moved by an administrator: the data, then the row.
+        shutil.move(self.share.get_path(), os.path.join(elsewhere, self.share.id))
+        self.change(filesystem=other_filesystem)
+
+        with self.no_cache():
+            self.assertEqual(interface.mkdir(self.path('after'), None), SFTP_OK)
+        self.assertTrue(os.path.isdir(os.path.join(elsewhere, self.share.id, 'after')))
+
+
+class TestSessionDoesNotWriteTheShareRowBack(_OpenTestCase):
+    """
+    Nothing a session does saves the Share row from its own copy of it. That
+    copy dates from when the session connected, so saving it would put every
+    column back as it was then -- and Share's pre-save hook acts on a change
+    of filesystem or link target by moving the share.
+
+    The operations that log (mkdir, rename, remove, rmdir) record a ShareLog
+    and update the modified date on their own; the symlink scan runs on a copy
+    of the row read at that moment.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.interface = self.interface_for(self.owner)
+        # An administrator edits the share after the session has connected.
+        Share.objects.filter(id=self.share.id).update(
+            name='Renamed since', notes='edited since', read_only=False)
+
+    def assertRowUntouched(self):
+        row = Share.objects.get(id=self.share.id)
+        self.assertEqual((row.name, row.notes), ('Renamed since', 'edited since'))
+
+    def test_operations_that_log_leave_the_row_alone(self):
+        steps = (
+            ('mkdir', lambda: self.interface.mkdir(self.path('made'), None)),
+            ('rename', lambda: self.interface.rename(self.path('hello.txt'),
+                                                     self.path('renamed.txt'))),
+            ('remove', lambda: self.interface.remove(self.path('renamed.txt'))),
+            ('rmdir', lambda: self.interface.rmdir(self.path('made'))),
+        )
+        for name, step in steps:
+            with self.subTest(operation=name):
+                self.assertEqual(step(), SFTP_OK)
+                self.assertRowUntouched()
+        self.assertEqual(ShareLog.objects.filter(share=self.share).count(), len(steps))
+
+    def test_operations_that_log_still_move_the_modified_date(self):
+        was = timezone.now() - datetime.timedelta(days=1)
+        Share.objects.filter(id=self.share.id).update(updated=was)
+
+        self.assertEqual(self.interface.mkdir(self.path('made'), None), SFTP_OK)
+
+        self.assertGreater(Share.objects.get(id=self.share.id).updated, was)
+
+    def test_an_upload_leaves_the_row_alone(self):
+        handle = self.assertOpened(self.open(self.interface, 'upload.bin',
+                                             os.O_WRONLY | os.O_CREAT))
+        handle.write(0, b'data')
+        handle.close()
+        self.assertRowUntouched()
+
+    def test_a_share_moved_since_is_not_moved_back(self):
+        elsewhere = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, elsewhere, ignore_errors=True)
+        other_filesystem = Filesystem.objects.create(
+            name='otherfs', description='another filesystem', path=elsewhere,
+            type=Filesystem.TYPE_STANDARD)
+        os.makedirs(os.path.join(elsewhere, self.share.id))
+        Share.objects.filter(id=self.share.id).update(filesystem=other_filesystem)
+
+        with mock.patch.object(Share, 'move_share') as move_share:
+            with self.no_cache():
+                self.interface.mkdir(self.path('made'), None)
+
+        move_share.assert_not_called()
+        self.assertEqual(Share.objects.get(id=self.share.id).filesystem_id,
+                         other_filesystem.id)
+
+
+class TestSymlinkScanFromASession(_OpenTestCase):
+    """
+    A share that has symlinks is re-scanned from time to time while a session
+    uses it, and again whenever a path resolves outside it. The scan saves
+    what it finds; it does so on the row as it is at that moment, and the
+    session's copy picks up the result.
+    """
+
+    def setUp(self):
+        super().setUp()
+        # A link that is allowed: it stays inside the share.
+        os.symlink(self.real('docs'), self.real('docs-link'))
+        self.share.check_paths()
+        self.assertTrue(self.share.symlinks_found)
+        self.interface = self.interface_for(self.owner)
+
+    def test_the_scan_leaves_the_rest_of_the_row_alone(self):
+        Share.objects.filter(id=self.share.id).update(name='Renamed since', notes='edited since')
+
+        with mock.patch.object(Share, 'check_paths', autospec=True,
+                               side_effect=Share.check_paths) as check_paths:
+            self.interface.stat(self.path())
+
+        check_paths.assert_called_once()
+        row = Share.objects.get(id=self.share.id)
+        self.assertEqual((row.name, row.notes), ('Renamed since', 'edited since'))
+        self.assertTrue(row.symlinks_found)
+
+    def test_what_the_scan_finds_reaches_the_session(self):
+        """A link that leaves the allowed directories locks the share."""
+        os.symlink(self.outside_dir, self.real('elsewhere'))
+
+        self.assertEqual(self.interface.stat(self.path()), SFTP_PERMISSION_DENIED)
+
+        self.assertTrue(Share.objects.get(id=self.share.id).locked)
+        self.assertTrue(self.interface.shares[self.share.slug_or_id].locked)
+
+    def test_a_share_deleted_before_the_scan_is_denied(self):
+        Share.objects.filter(id=self.share.id).delete()
+        with self.assertLogs(level='WARNING') as logs:
+            self.assertEqual(self.interface.stat(self.path()), SFTP_PERMISSION_DENIED)
+        self.assertIn('Share disappeared', logs.output[0])

@@ -91,12 +91,19 @@ SFTP_SESSION_SWEEP_INTERVAL_SECONDS = 5
 #Keepalive interval for established connections, so clients that vanished without
 #closing (NAT timeouts, sleeping laptops) release their slot.  0 disables.
 SFTP_KEEPALIVE_SECONDS = 60
-#How long a share's permissions and lock flag are reused within one SFTP session
-#before being re-read.  Without this every file opened costs a permission query,
-#so a 10,000 file transfer made 10,000 of them.  The cost is that a permission
-#revoked mid-session, or a share locked mid-session, takes up to this long to
-#take effect.  0 checks every time, as before.
+#How long a share's permissions and settings (locked, read only, secure, owner,
+#filesystem) are reused within one SFTP session before being re-read.  Without
+#this every file opened costs a permission query, so a 10,000 file transfer made
+#10,000 of them.  The cost is that a change made mid-session -- a permission
+#revoked, a share locked or made read only -- takes up to this long to take
+#effect.  0 checks every time, as before.
 SFTP_PERMISSION_CACHE_SECONDS = 60
+#How many files one connection may hold open at once.  Every open file is a
+#descriptor from the same pool as the daemon's sockets, so this bounds one
+#connection's share of it.  The bound on the daemon as a whole is this times
+#SFTP_MAX_SESSIONS: keep that under the process's descriptor limit (ulimit -n).
+#0 means no limit.
+SFTP_MAX_OPEN_FILES_PER_SESSION = 256
 #Buffer size for uploads.  Only helps above the client's block size -- Python
 #writes anything larger than the buffer straight to disk -- so keep it well
 #above the ~32KB blocks typical clients send.  Costs one buffer per open upload
