@@ -57,6 +57,7 @@ from unittest import mock
 
 import paramiko
 from django.conf import settings
+from django.db import DatabaseError
 from django.test import TestCase
 from django.utils import timezone
 from guardian.shortcuts import remove_perm
@@ -593,6 +594,23 @@ class TestLockStateFreshness(_SFTPInterfaceTestCase):
                 with self.assertRaises(PermissionDenied):
                     interface._get_share(self.path())
         self.assertIn('Share disappeared', logs.output[0])
+
+    def test_a_re_read_that_fails_is_made_again_by_the_next_request(self):
+        """
+        A re-read that raises has told the session nothing. It does not count
+        as one made: the next request asks again, rather than serving the share
+        as it was for another SFTP_PERMISSION_CACHE_SECONDS.
+        """
+        interface = self.interface_for(self.writer)
+        self.lock_in_database()
+
+        with mock.patch.object(Share.objects, 'filter',
+                               side_effect=DatabaseError('connection already closed')):
+            with self.assertRaises(DatabaseError):
+                interface._get_share(self.path())
+
+        with self.assertRaises(PermissionDenied):
+            interface._get_share(self.path())
 
 
 class TestUploadBuffering(_SFTPInterfaceTestCase):
@@ -1870,6 +1888,27 @@ class TestSessionDoesNotWriteTheShareRowBack(_OpenTestCase):
 
         self.assertGreater(Share.objects.get(id=self.share.id).updated, was)
 
+    def test_the_modified_date_moves_again_a_day_later(self):
+        """
+        A session moves the date at most once a minute. The time since it last
+        did is measured whole: a day and ten seconds is not ten seconds.
+        """
+        was = timezone.now() - datetime.timedelta(days=2)
+        Share.objects.filter(id=self.share.id).update(updated=was)
+        self.interface.modified_date[self.share.id] = (
+            timezone.now() - datetime.timedelta(days=1, seconds=10))
+
+        self.assertEqual(self.interface.mkdir(self.path('made'), None), SFTP_OK)
+
+        self.assertGreater(Share.objects.get(id=self.share.id).updated, was)
+
+    def test_a_share_with_no_modified_date_is_given_one(self):
+        Share.objects.filter(id=self.share.id).update(updated=None)
+
+        self.assertEqual(self.interface.mkdir(self.path('made'), None), SFTP_OK)
+
+        self.assertIsNotNone(Share.objects.get(id=self.share.id).updated)
+
     def test_an_upload_leaves_the_row_alone(self):
         handle = self.assertOpened(self.open(self.interface, 'upload.bin',
                                              os.O_WRONLY | os.O_CREAT))
@@ -1898,9 +1937,10 @@ class TestSessionDoesNotWriteTheShareRowBack(_OpenTestCase):
 class TestSymlinkScanFromASession(_OpenTestCase):
     """
     A share that has symlinks is re-scanned from time to time while a session
-    uses it, and again whenever a path resolves outside it. The scan saves
-    what it finds; it does so on the row as it is at that moment, and the
-    session's copy picks up the result.
+    uses it, and again whenever a path resolves outside it. The scan runs on
+    the row as it is at that moment and records only what it found, so the
+    rest of the row stays as it is -- including anything changed while the
+    scan was running. The session's copy picks up the result.
     """
 
     def setUp(self):
@@ -1922,6 +1962,39 @@ class TestSymlinkScanFromASession(_OpenTestCase):
         row = Share.objects.get(id=self.share.id)
         self.assertEqual((row.name, row.notes), ('Renamed since', 'edited since'))
         self.assertTrue(row.symlinks_found)
+
+    def test_a_share_edited_during_the_scan_keeps_those_edits(self):
+        """
+        The scan is a find over the whole share and can take a long time. What
+        an administrator does to the share meanwhile -- locking it, above all
+        -- is not undone when the scan records what it found.
+        """
+        scan = Share.check_paths
+
+        def scan_while_an_administrator_edits(share, *args, **kwargs):
+            Share.objects.filter(id=share.id).update(
+                locked=True, read_only=True, name='Renamed during')
+            return scan(share, *args, **kwargs)
+
+        with mock.patch.object(Share, 'check_paths', autospec=True,
+                               side_effect=scan_while_an_administrator_edits):
+            self.interface.stat(self.path())
+
+        row = Share.objects.get(id=self.share.id)
+        self.assertTrue(row.locked)
+        self.assertTrue(row.read_only)
+        self.assertEqual(row.name, 'Renamed during')
+
+    def test_the_scan_records_what_it_found(self):
+        os.symlink(self.real('docs'), self.real('more-docs'))
+        Share.objects.filter(id=self.share.id).update(last_checked=None)
+
+        self.interface.stat(self.path())
+
+        row = Share.objects.get(id=self.share.id)
+        self.assertIsNotNone(row.last_checked)
+        self.assertTrue(any(link['path'].endswith('/more-docs') for link in row.meta['symlinks']),
+                        row.meta['symlinks'])
 
     def test_what_the_scan_finds_reaches_the_session(self):
         """A link that leaves the allowed directories locks the share."""

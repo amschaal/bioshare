@@ -326,7 +326,9 @@ class Share(models.Model):
         self.last_checked = timezone.now()
         self.save()
         return message
-    def check_paths(self, check_symlinks=True):
+    def check_paths(self, check_symlinks=True, save=True):
+        # save=False leaves recording the result to the caller.  The save here
+        # writes every column of the row, as this instance has them.
         self.path_exists = self.check_path()
         if self.path_exists:
             self.real_path = os.path.realpath(self.get_path())
@@ -344,7 +346,8 @@ class Share(models.Model):
                     self.symlinks_found = None
                     self.illegal_path_found = None
         self.last_checked = timezone.now()
-        self.save()
+        if save:
+            self.save()
     def create_link(self):
         os.umask(settings.UMASK)
         self.check_link_path()

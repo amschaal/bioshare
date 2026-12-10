@@ -8,6 +8,7 @@ import threading
 import time
 from django.utils import timezone
 from django.contrib.auth import authenticate
+from django.db.models import Q
 import paramiko
 from paramiko import SFTPServer, SFTPServerInterface
 from paramiko.sftp import CMD_CLOSE, SFTP_BAD_MESSAGE, SFTP_OK, SFTP_OP_UNSUPPORTED
@@ -838,22 +839,38 @@ class SFTPInterface (SFTPServerInterface):
         if share.locked:
             raise PermissionDenied('Share is locked.  Contact the application administrator.')
         return share
+    # The columns of a Share that the symlink scan, Share.check_paths, fills in.
+    _SCAN_FIELDS = ('path_exists', 'real_path', 'meta', 'symlinks_found', 'illegal_path_found', 'last_checked')
+
     def _check_paths(self, share):
         """
-        Run the symlink scan for `share`, on the row as it is now.
+        Run the symlink scan for `share`, on the row as it is now, and record
+        only what the scan found.
 
-        check_paths() saves the whole row.  The Share objects in self.shares
-        were loaded when the session connected, so saving one of those would
-        write every column back as it was then.  The scan runs on a copy read
-        at this moment instead, and what it found is carried over to the
-        session's own.
+        The Share objects in self.shares were loaded when the session
+        connected, so the scan runs on a copy read at this moment instead, and
+        what it found is carried over to the session's own.
+
+        Even that copy is not saved whole.  The scan is a find over the entire
+        share and can take a long time, and saving the row afterwards would put
+        back every column as it was when the scan started: a share locked,
+        renamed or moved by an administrator meanwhile would be unlocked,
+        renamed back or -- through Share's pre-save hook -- moved back.  So the
+        columns in _SCAN_FIELDS are written with an UPDATE, which runs no hooks.
+        `locked` is written only when this scan is what locked the share; a
+        scan never unlocks one.
         """
         current = Share.objects.filter(id=share.id).first()
         if current is None:
             logging.warning('Share disappeared during an SFTP session: %s', share.id)
             share.locked = True
             return
-        current.check_paths()
+        was_locked = current.locked
+        current.check_paths(save=False)
+        found = {field: getattr(current, field) for field in self._SCAN_FIELDS}
+        if current.locked and not was_locked:
+            found['locked'] = True
+        Share.objects.filter(id=share.id).update(**found)
         share.locked = current.locked
         share.symlinks_found = current.symlinks_found
         share.illegal_path_found = current.illegal_path_found
@@ -881,8 +898,11 @@ class SFTPInterface (SFTPServerInterface):
         last_checked = self._state_checked.get(share.id)
         if last_checked and (now - last_checked).total_seconds() < SFTP_PERMISSION_CACHE_SECONDS:
             return
-        self._state_checked[share.id] = now
         current = Share.objects.filter(id=share.id).values(*self._REFRESHED_FIELDS).first()
+        # Recorded only once the query has answered.  If it raises, this request
+        # fails and the next one asks again; recording it first would have the
+        # session carry on with the state it had for another whole window.
+        self._state_checked[share.id] = now
         if current is None:
             # The row is gone underneath us.  Deny rather than carry on against
             # a share that no longer exists.
@@ -922,9 +942,13 @@ class SFTPInterface (SFTPServerInterface):
         share = self._get_share(path)
         previous_date = self.modified_date.get(share.id,None)
         current_date = timezone.now()
-        if not previous_date or (current_date-previous_date).seconds > SFTP_UPDATE_SHARE_MODIFIED_DATE_FREQUENCY_SECONDS:
+        # total_seconds(), not .seconds: .seconds is the interval with its whole
+        # days taken off, so a day and ten seconds would count as ten seconds.
+        if not previous_date or (current_date-previous_date).total_seconds() > SFTP_UPDATE_SHARE_MODIFIED_DATE_FREQUENCY_SECONDS:
             self.modified_date[share.id] = current_date
-            Share.objects.filter(id=share.id,updated__lt=current_date).update(updated=current_date)
+            # The date only ever moves forward.  A share that has no date yet
+            # needs its own condition: updated__lt never matches NULL.
+            Share.objects.filter(Q(updated__lt=current_date) | Q(updated__isnull=True), id=share.id).update(updated=current_date)
     def _get_subpath(self, path): # takes /<share_id>/subpath
         return self._split_path(path)[1]
     def _create_log(self, path, action, text): # takes /<share_id>/subpath for path
