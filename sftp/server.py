@@ -4,6 +4,7 @@ import logging
 import os
 import socket
 import stat as stdlib_stat
+import subprocess
 import threading
 import time
 from django.utils import timezone
@@ -509,6 +510,25 @@ def _may_set_mtime(attr):
         return False
     return True
 
+def _set_mtime_on_create(path, attr):
+    """
+    Apply the attributes a client sent with a request that creates something:
+    an open with O_CREAT, or a mkdir.
+
+    They are held to the same rule as SETSTAT -- see _may_set_mtime. The
+    modification time is honoured. Mode and ownership are not: what is created
+    gets the daemon's default mode under its umask, whatever the client asked
+    for. SFTPServer.set_file_attr is not used for this because it chmods to the
+    client's mode as given, without the umask, and chowns.
+
+    A size is ignored rather than refused. The request is to create something,
+    and that has been done; set_file_attr would act on a size by emptying the
+    file first.
+    """
+    if attr is None or not attr._flags & attr.FLAG_AMTIME:
+        return
+    os.utime(path, (attr.st_atime, attr.st_mtime))
+
 def _SFTPHandle_stat(self):
     try:
         # os.fstat reports what the kernel has, which since writes stopped being
@@ -834,6 +854,9 @@ class SFTPInterface (SFTPServerInterface):
         if not last_checked or (now - last_checked).total_seconds() > SYMLINK_RECHECK_INTERVAL_SECONDS:
             if share.symlinks_found:
                 self._check_paths(share)
+            # Recorded whether or not the scan could be completed, so that one
+            # which cannot is tried again after the interval, not on every
+            # request.  See _check_paths.
             self._symlink_checked[share.id] = now
         self._refresh_share_state(share)
         if share.locked:
@@ -859,6 +882,13 @@ class SFTPInterface (SFTPServerInterface):
         columns in _SCAN_FIELDS are written with an UPDATE, which runs no hooks.
         `locked` is written only when this scan is what locked the share; a
         scan never unlocks one.
+
+        A scan that cannot be completed -- find timing out, or failing on
+        something it cannot read -- is logged and changes nothing: nothing is
+        recorded, and the session goes on serving the share as it was.  The
+        scan is the second check, not the only one.  Every path a client names
+        is still resolved and checked on its own, by _realpath and is_realpath,
+        whether or not a scan has run.
         """
         current = Share.objects.filter(id=share.id).first()
         if current is None:
@@ -866,7 +896,11 @@ class SFTPInterface (SFTPServerInterface):
             share.locked = True
             return
         was_locked = current.locked
-        current.check_paths(save=False)
+        try:
+            current.check_paths(save=False)
+        except (subprocess.SubprocessError, OSError, UnicodeDecodeError) as e:
+            logging.warning('The symlink scan of share %s could not be completed: %s', share.id, e)
+            return
         found = {field: getattr(current, field) for field in self._SCAN_FIELDS}
         if current.locked and not was_locked:
             found['locked'] = True
@@ -898,7 +932,7 @@ class SFTPInterface (SFTPServerInterface):
         last_checked = self._state_checked.get(share.id)
         if last_checked and (now - last_checked).total_seconds() < SFTP_PERMISSION_CACHE_SECONDS:
             return
-        current = Share.objects.filter(id=share.id).values(*self._REFRESHED_FIELDS).first()
+        current = Share.objects.filter(id=share.id).values('symlinks_found', *self._REFRESHED_FIELDS).first()
         # Recorded only once the query has answered.  If it raises, this request
         # fails and the next one asks again; recording it first would have the
         # session carry on with the state it had for another whole window.
@@ -909,6 +943,11 @@ class SFTPInterface (SFTPServerInterface):
             logging.warning('Share disappeared during an SFTP session: %s', share.id)
             share.locked = True
             return
+        # Whether the share has symlinks decides whether _get_share re-scans it
+        # from time to time, so a share that has gained some since the session
+        # connected has to be noticed.  It has no bearing on permissions, and
+        # its value moves with every scan, so it is kept out of `changed`.
+        share.symlinks_found = current.pop('symlinks_found')
         changed = False
         for field, value in current.items():
             if getattr(share, field) != value:
@@ -951,6 +990,18 @@ class SFTPInterface (SFTPServerInterface):
             Share.objects.filter(Q(updated__lt=current_date) | Q(updated__isnull=True), id=share.id).update(updated=current_date)
     def _get_subpath(self, path): # takes /<share_id>/subpath
         return self._split_path(path)[1]
+    def _refuse_share_itself(self, path):
+        """
+        Raise PermissionDenied if `path` names a share rather than something
+        inside one.
+
+        A share's own directory belongs to the application, which creates,
+        moves and removes it along with the share's row.  Removing it, renaming
+        it, or putting something else in its place is not for a client to do,
+        whatever its permissions on what the share holds.
+        """
+        if not self._get_subpath(path):
+            raise PermissionDenied('That path is a share, not something inside one.')
     def _create_log(self, path, action, text): # takes /<share_id>/subpath for path
         # share_updated=False: updating the share from here would save the whole
         # row from this session's copy of it, which dates from when the session
@@ -1097,11 +1148,10 @@ class SFTPInterface (SFTPServerInterface):
         # SFTP_WRITE_BUFFER_SIZE.  Read-write modes keep the default, since
         # a large buffer there would penalise seeking clients.
         buffering = SFTP_WRITE_BUFFER_SIZE if fstr in ('wb', 'ab') else -1
-        mode = getattr(attr, 'st_mode', None)
-        if mode is None:
-            # os.open() defaults to 0777 which is
-            # an odd default mode for files
-            mode = o666
+        # The mode of a new file is not the client's to choose; see
+        # _set_mtime_on_create.  It is 0666 less the daemon's umask.  (os.open()
+        # defaults to 0777, which is an odd default mode for files.)
+        mode = o666
         if not self._open_files.acquire():
             if self._open_files.refused == 1:
                 logging.warning('SFTP connection for %s has reached its limit of %s open files',
@@ -1115,12 +1165,11 @@ class SFTPInterface (SFTPServerInterface):
         except BaseException:
             self._open_files.release()
             raise
-        if (flags & os.O_CREAT) and (attr is not None):
-            # The file is open either way; attributes that cannot be applied
-            # are logged, not a reason to fail the open.
+        if flags & os.O_CREAT:
+            # The file is open either way; a time that cannot be applied is
+            # logged, not a reason to fail the open.
             try:
-                attr._flags &= ~attr.FLAG_PERMISSIONS
-                SFTPServer.set_file_attr(path, attr)
+                _set_mtime_on_create(path, attr)
             except Exception as e:
                 logging.error('Error setting file flags: %s', e)
         fobj = SFTPHandle(flags,permissions=permissions)
@@ -1134,6 +1183,7 @@ class SFTPInterface (SFTPServerInterface):
     def remove(self, path):
 #         if not Share.PERMISSION_DELETE in self._get_bioshare_path_permissions(path):
 #             return PermissionDenied()
+        self._refuse_share_itself(path)
         real_path = self._realpath(path)
         # No local OSError handler: sftp_response converts it identically, and
         # logs the errno on the way past. Catching it here would swallow that.
@@ -1144,6 +1194,10 @@ class SFTPInterface (SFTPServerInterface):
     @sftp_response
     @permissions_required([Share.PERMISSION_DELETE,Share.PERMISSION_WRITE])
     def rename(self, oldpath, newpath):
+        # Neither end may be a share itself: that would move a share's own
+        # directory, or put something else in its place.
+        self._refuse_share_itself(oldpath)
+        self._refuse_share_itself(newpath)
         # Verify write permission on destination share (decorator only checks oldpath)
         dest_permissions = self._get_bioshare_path_permissions(newpath)
         if Share.PERMISSION_WRITE not in dest_permissions:
@@ -1165,6 +1219,11 @@ class SFTPInterface (SFTPServerInterface):
     @permissions_required([Share.PERMISSION_WRITE])
     def mkdir(self, path, attr):
         real_path = self._realpath(path)
+        if not os.path.isdir(real_path):
+            # Asking for a share's directory when it is there is harmless, and
+            # is answered below like any other directory that exists.  Creating
+            # one is not for a client to do.
+            self._refuse_share_itself(path)
         try:
             os.mkdir(real_path)
         except FileExistsError:
@@ -1181,13 +1240,18 @@ class SFTPInterface (SFTPServerInterface):
                 return SFTP_OK
             raise
         self._path_modified(path)
-        if attr is not None:
-            SFTPServer.set_file_attr(real_path, attr)
+        # The directory is there either way; a time that cannot be applied is
+        # logged, not a reason to fail the mkdir.
+        try:
+            _set_mtime_on_create(real_path, attr)
+        except OSError as e:
+            logging.error('Error setting directory time: %s', e)
         self._create_log(path, ShareLog.ACTION_FOLDER_CREATED, 'SFTP folder created')
         return SFTP_OK
     @sftp_response
     @permissions_required([Share.PERMISSION_DELETE])
     def rmdir(self, path):
+        self._refuse_share_itself(path)
         real_path = self._realpath(path)
         os.rmdir(real_path)
         self._path_modified(path)

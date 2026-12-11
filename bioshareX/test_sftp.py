@@ -26,13 +26,16 @@ Seven concerns are covered here:
 
   * **Path handling** -- a client path is ``/<share>/<subpath>``, normalised
     before use so that the subpath always resolves within that share. These
-    tests cover repeated separators, ``.`` and ``..`` for every operation.
+    tests cover repeated separators, ``.`` and ``..`` for every operation. A
+    path that names a share itself is not one a client can remove, rename or
+    create.
 
   * **Opening files** -- what an open() needs depends on what its flags can
     do: a plain read needs view and download, anything that can create, change
     or empty a file needs view and write, and reading through any handle needs
     download. An open that fails gives its descriptor back, and a connection
-    can hold only so many files open at once.
+    can hold only so many files open at once. Of the attributes a client sends
+    with a create, or with a mkdir, only the modification time is used.
 
   * **Share state** -- a session loads its shares when it connects. These tests
     check that it goes on acting on each share as it is now, and that nothing
@@ -51,6 +54,8 @@ import errno
 import logging
 import os
 import shutil
+import stat as stdlib_stat
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -1660,7 +1665,7 @@ class TestAnOpenGivesItsDescriptorBack(_OpenTestCase):
         refused = OSError(errno.EPERM, 'Operation not permitted')
 
         def attempt():
-            with mock.patch.object(sftp_server.SFTPServer, 'set_file_attr', side_effect=refused):
+            with mock.patch.object(sftp_server.os, 'utime', side_effect=refused):
                 with self.assertLogs(level='ERROR') as logs:
                     handle = interface.open(self.path('created.bin'),
                                             os.O_WRONLY | os.O_CREAT, attrs(mtime=A_TIME))
@@ -1842,6 +1847,40 @@ class TestSessionActsOnTheShareAsItIsNow(_OpenTestCase):
             self.assertEqual(interface.mkdir(self.path('after'), None), SFTP_OK)
         self.assertTrue(os.path.isdir(os.path.join(elsewhere, self.share.id, 'after')))
 
+    def test_a_share_that_gains_symlinks_starts_being_scanned(self):
+        """
+        Whether a share has symlinks decides whether a session re-scans it from
+        time to time. A session that connected before the share had any finds
+        out along with the rest of the share's state.
+        """
+        interface = self.interface_for(self.owner)
+        interface.stat(self.path())
+        os.symlink(self.real('docs'), self.real('docs-link'))
+        Share.objects.get(id=self.share.id).check_paths()  # as the web application does
+
+        with self.no_cache():
+            interface.stat(self.path())
+        interface._symlink_checked.clear()  # the next scan is due
+        with mock.patch.object(Share, 'check_paths', autospec=True,
+                               side_effect=Share.check_paths) as check_paths:
+            interface.stat(self.path())
+
+        check_paths.assert_called_once()
+
+    def test_a_new_scan_date_does_not_drop_the_permission_memo(self):
+        """
+        The date symlinks were last found moves with every scan, and
+        permissions do not depend on it.
+        """
+        interface = self.interface_for(self.writer)
+        interface._get_bioshare_path_permissions(self.path())
+        self.change(symlinks_found=timezone.now())
+
+        interface._state_checked.clear()  # the state is due a re-read; the memo is not
+
+        with self.assertNumQueries(1):
+            interface._get_bioshare_path_permissions(self.path())
+
 
 class TestSessionDoesNotWriteTheShareRowBack(_OpenTestCase):
     """
@@ -1941,7 +1980,13 @@ class TestSymlinkScanFromASession(_OpenTestCase):
     the row as it is at that moment and records only what it found, so the
     rest of the row stays as it is -- including anything changed while the
     scan was running. The session's copy picks up the result.
+
+    A scan that cannot be completed is logged and changes nothing. The share
+    goes on being served, each path still checked on its own, and the scan is
+    tried again when the next one is due.
     """
+
+    FIND_FAILED = subprocess.CalledProcessError(1, ['find'])
 
     def setUp(self):
         super().setUp()
@@ -2010,3 +2055,180 @@ class TestSymlinkScanFromASession(_OpenTestCase):
         with self.assertLogs(level='WARNING') as logs:
             self.assertEqual(self.interface.stat(self.path()), SFTP_PERMISSION_DENIED)
         self.assertIn('Share disappeared', logs.output[0])
+
+    def test_a_scan_that_cannot_be_completed_does_not_stop_the_share_being_served(self):
+        ways_to_fail = (
+            ('find exits non-zero', dict(side_effect=self.FIND_FAILED)),
+            ('find times out', dict(side_effect=subprocess.TimeoutExpired(['find'], 30))),
+            ('find cannot be run', dict(side_effect=OSError(errno.ENOMEM, 'Cannot allocate memory'))),
+            ('a name that is not UTF-8', dict(return_value=b'/somewhere/\xff\n')),
+        )
+        for name, behaviour in ways_to_fail:
+            with self.subTest(name):
+                interface = self.interface_for(self.owner)
+                with mock.patch.object(subprocess, 'check_output', **behaviour):
+                    with self.assertLogs(level='WARNING') as logs:
+                        result = interface.stat(self.path())
+                self.assertIsInstance(result, paramiko.SFTPAttributes)
+                self.assertIn('could not be completed', logs.output[0])
+
+    def test_a_scan_that_cannot_be_completed_is_not_tried_again_until_one_is_due(self):
+        with mock.patch.object(subprocess, 'check_output', side_effect=self.FIND_FAILED) as find:
+            with self.assertLogs(level='WARNING'):
+                self.interface.stat(self.path())
+            self.interface.stat(self.path())
+            self.interface.stat(self.path('docs'))
+
+        find.assert_called_once()
+
+    def test_a_scan_that_cannot_be_completed_records_nothing(self):
+        columns = sftp_server.SFTPInterface._SCAN_FIELDS + ('locked',)
+        before = Share.objects.filter(id=self.share.id).values(*columns).get()
+
+        with mock.patch.object(subprocess, 'check_output', side_effect=self.FIND_FAILED):
+            with self.assertLogs(level='WARNING'):
+                self.interface.stat(self.path())
+
+        self.assertEqual(Share.objects.filter(id=self.share.id).values(*columns).get(), before)
+        self.assertFalse(self.interface.shares[self.share.slug_or_id].locked)
+
+    def test_a_path_that_leaves_the_share_is_denied_without_a_completed_scan(self):
+        """Each path is checked on its own, whatever became of the scan."""
+        os.symlink(self.outside_dir, self.real('elsewhere'))
+
+        with mock.patch.object(subprocess, 'check_output', side_effect=self.FIND_FAILED):
+            with self.assertLogs(level='WARNING'):
+                self.assertEqual(self.interface.stat(self.path('elsewhere')),
+                                 SFTP_PERMISSION_DENIED)
+
+
+class TestAShareItselfIsNotAClientsToChange(_OpenTestCase):
+    """
+    A client path names a share, or something inside one. Removing, renaming
+    and creating are for what is inside: a share's own directory is created,
+    moved and removed by the application, along with the share's row. See
+    _refuse_share_itself.
+    """
+
+    def setUp(self):
+        super().setUp()
+        # Before the session connects, so that it is one of the session's shares.
+        self.empty = self.make_share(self.owner, name='Empty')
+        self.interface = self.interface_for(self.owner)
+
+    def share_path(self, share=None):
+        return '/%s' % (share or self.share).slug_or_id
+
+    def test_rmdir_does_not_remove_a_shares_directory(self):
+        self.assertEqual(self.interface.rmdir(self.share_path(self.empty)),
+                         SFTP_PERMISSION_DENIED)
+        self.assertTrue(os.path.isdir(self.empty.get_path()))
+
+    def test_a_share_is_recognised_however_its_path_is_written(self):
+        share = self.share_path(self.empty)
+        for path in (share + '/', share + '/.', share + '//', share + '/docs/..'):
+            with self.subTest(path=path):
+                self.assertEqual(self.interface.rmdir(path), SFTP_PERMISSION_DENIED)
+        self.assertTrue(os.path.isdir(self.empty.get_path()))
+
+    def test_remove_does_not_apply_to_a_share(self):
+        self.assertEqual(self.interface.remove(self.share_path(self.empty)),
+                         SFTP_PERMISSION_DENIED)
+        self.assertTrue(os.path.isdir(self.empty.get_path()))
+
+    def test_a_share_is_not_renamed_into_another(self):
+        self.assertEqual(
+            self.interface.rename(self.share_path(), self.path('moved', share=self.empty)),
+            SFTP_PERMISSION_DENIED)
+        self.assertEqual(self.content(), self.CONTENT)
+        self.assertEqual(os.listdir(self.empty.get_path()), [])
+
+    def test_a_rename_does_not_put_something_in_a_shares_place(self):
+        self.assertEqual(
+            self.interface.rename(self.path('docs'), self.share_path(self.empty)),
+            SFTP_PERMISSION_DENIED)
+        self.assertTrue(os.path.isdir(self.real('docs')))
+        self.assertEqual(os.listdir(self.empty.get_path()), [])
+
+    def test_mkdir_of_a_share_that_is_there_is_answered_like_any_directory(self):
+        self.assertEqual(self.interface.mkdir(self.share_path(), None), SFTP_OK)
+        self.assertEqual(ShareLog.objects.filter(share=self.share).count(), 0)
+
+    def test_mkdir_does_not_create_a_shares_directory(self):
+        os.rmdir(self.empty.get_path())
+        self.assertEqual(self.interface.mkdir(self.share_path(self.empty), None),
+                         SFTP_PERMISSION_DENIED)
+        self.assertFalse(os.path.exists(self.empty.get_path()))
+
+
+class TestWhatACreateTakesFromTheClient(_OpenTestCase):
+    """
+    A client can send attributes with an open that creates a file, and with a
+    mkdir. Only the modification time is taken from them: what is created gets
+    the mode and owner the daemon gives anything it creates. See
+    _set_mtime_on_create.
+
+    Modes are compared with those of a file and a directory made with no
+    attributes at all, so the tests do not depend on the umask they run under.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.interface = self.interface_for(self.writer)
+
+    def create(self, subpath, attr):
+        """Open with O_CREAT, as an upload does, and close again."""
+        handle = self.assertOpened(
+            self.open(self.interface, subpath, os.O_WRONLY | os.O_CREAT, attr))
+        handle.close()
+
+    def mode(self, subpath):
+        return stdlib_stat.S_IMODE(os.stat(self.real(subpath)).st_mode)
+
+    def test_a_new_file_gets_the_same_mode_whatever_mode_is_asked_for(self):
+        self.create('plain.bin', None)
+        for asked in (0o600, 0o777, 0o4755):
+            with self.subTest(asked=oct(asked)):
+                name = 'asked-%o.bin' % asked
+                self.create(name, attrs(mode=asked))
+                self.assertEqual(oct(self.mode(name)), oct(self.mode('plain.bin')))
+
+    def test_a_new_directory_gets_the_same_mode_whatever_mode_is_asked_for(self):
+        self.assertEqual(self.interface.mkdir(self.path('plain'), None), SFTP_OK)
+        for asked in (0o700, 0o777, 0o1777):
+            with self.subTest(asked=oct(asked)):
+                name = 'asked-%o' % asked
+                self.assertEqual(self.interface.mkdir(self.path(name), attrs(mode=asked)),
+                                 SFTP_OK)
+                self.assertEqual(oct(self.mode(name)), oct(self.mode('plain')))
+
+    def test_an_owner_asked_for_is_not_applied(self):
+        attr = attrs()
+        attr.st_uid, attr.st_gid = os.getuid(), os.getgid()
+        attr._flags |= attr.FLAG_UIDGID
+
+        with mock.patch.object(sftp_server.os, 'chown') as chown:
+            self.create('owned.bin', attr)
+            self.assertEqual(self.interface.mkdir(self.path('owned'), attr), SFTP_OK)
+
+        chown.assert_not_called()
+
+    def test_a_size_sent_with_a_create_leaves_a_file_that_exists_as_it_is(self):
+        self.create('hello.txt', attrs(size=0))
+        self.assertEqual(self.content(), self.CONTENT)
+
+    def test_the_modification_time_asked_for_is_applied(self):
+        self.create('dated.bin', attrs(mtime=A_TIME))
+        self.assertEqual(self.interface.mkdir(self.path('dated'), attrs(mtime=A_TIME)),
+                         SFTP_OK)
+        self.assertEqual(int(os.stat(self.real('dated.bin')).st_mtime), A_TIME)
+        self.assertEqual(int(os.stat(self.real('dated')).st_mtime), A_TIME)
+
+    def test_a_time_that_cannot_be_applied_does_not_fail_the_mkdir(self):
+        refused = OSError(errno.EPERM, 'Operation not permitted')
+        with mock.patch.object(sftp_server.os, 'utime', side_effect=refused):
+            with self.assertLogs(level='ERROR') as logs:
+                self.assertEqual(
+                    self.interface.mkdir(self.path('dated'), attrs(mtime=A_TIME)), SFTP_OK)
+        self.assertIn('Error setting directory time', logs.output[0])
+        self.assertTrue(os.path.isdir(self.real('dated')))
