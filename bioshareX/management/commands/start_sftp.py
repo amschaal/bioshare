@@ -44,5 +44,11 @@ class Command(BaseCommand):
 
         # Drop benign external-probe banner noise before it reaches either handler.
         logging.getLogger('paramiko.transport').addFilter(_SuppressBannerNoise())
+        # The files and directories the daemon creates in shares get
+        # settings.UMASK, as those the web application creates do.  Without
+        # this their mode would depend on the umask of whatever started the
+        # daemon.  It is the whole process's umask, so the log files made by
+        # later rotations get it too.
+        os.umask(settings.UMASK)
         server = BioshareSFTPServer(HOST_KEY)
         server.serve_forever('0.0.0.0', SSH_PORT)
